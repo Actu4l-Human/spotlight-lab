@@ -1,67 +1,41 @@
-# Distillation run: what we learned
+# Distillation results: request-level holdout
 
-12,000 rows from 1,500 Whiskers calls (`gen_data.py`, 408 s), a hash-trigram ridge scorer (`train.py`),
-and the numbers it produced.
+The bundled `data.jsonl` contains 12,000 item rows in 1,500 complete, eight-item requests with scores labeled `whiskers-1.0.0`. The corrected evaluation shuffles sorted request IDs with seed 0 and holds out 15%: 1,275 training requests (10,200 rows), 225 held-out requests (1,800 rows). No request contributes rows to both partitions.
 
-## The result
+## Offline ridge run
 
-Held-out requests (train on the first 1,200, test on the last 300):
+Measured with Python 3.13.17 on `data.jsonl` using five epochs, learning rate `0.001`, and weight decay `0.001`:
 
-| Model | Spearman vs Whiskers | Top-1 agreement |
-| --- | --- | --- |
-| Trigram ridge, 5 epochs @ lr 0.001 | **0.685** | 0.617 |
-| Trigram ridge, 15 epochs @ lr 0.002 | 0.682 | 0.637 |
-| Trigram ridge, 10 epochs @ lr 0.001 | 0.673 | 0.640 |
-| Trigram ridge, 25 epochs @ lr 0.01 | 0.546 | 0.597 |
-| Trigram ridge, 60 epochs @ lr 0.01 | 0.478 | 0.457 |
-| Trigram ridge, 25 epochs @ lr 0.03 | -0.108 | 0.133 |
-| Position-only baseline | -0.157 | — |
-| Random baseline | -0.006 | — |
+| Scorer | Mean Spearman | Top-1 agreement |
+| --- | ---: | ---: |
+| Hash-trigram regression | 0.619 | 0.493 |
+| Earlier position first | 0.108 | 0.151 |
+| Seeded random ordering | 0.018 | 0.138 |
 
-Split by `(item, probe)` pair instead of by request — so the test rows contain text the model never saw —
-the same configuration gives **Spearman 0.460, top-1 0.631** over 222 requests.
+All scorers use exactly the same complete held-out requests. Each request contributes equally. Spearman uses average ranks for ties and counts constant rankings as zero. Top-1 compares the earliest maximum-scoring item in each ranking, in request order.
 
-So the scorer does rank against Whiskers, and it generalises to unseen lines, though it loses about a third
-of its correlation when the text is new.
+Earlier figures are not directly comparable. The old `train.py` shuffled individual rows, despite the write-up describing a request split; the test metric could rank fragments of requests whose other items were in training. The old trainer also updated with an extra feature-weight factor and omitted structural weights at prediction time because it looked them up by a different index than it exported. The earlier unseen-text and hyperparameter conclusions are not established by this run. The bundled `model.json` is unchanged and was not used for the table.
 
-## What the numbers say
+## Limits
 
-1. **Less training is better.** Correlation falls monotonically past ~5 epochs (0.685 → 0.673 → 0.546 →
-   0.478). The model is not underfit; it overfits the repeated items fast, because 83% of a request's items
-   are repeats of a small pool.
-2. **Learning rate is a stability knob, not a quality knob.** At lr 0.03 the run collapses to -0.108; at
-   0.001–0.003 everything lands in 0.66–0.69. The useful range is narrow and one-sided.
-3. **Generalisation is real but partial.** 0.685 on seen text, 0.460 on unseen. The trigram features carry
-   genuine signal about which lines a probe likes; they just do not carry all of it.
-4. **The data ceiling is still there.** 1,500 requests drew from 42 distinct `(item, probe)` combinations.
-   That bounds how much a text model can learn, and it is why the unseen-text drop is as large as it is.
+- Held-out **requests** are not held-out **content**. The data draws from 42 distinct items and six probes. All 249 distinct `(item, probe)` pairs in holdout also occur in training (252 in training); only 56.3% of items in a held-out request are distinct on average. This measures agreement on new combinations of familiar material, not generalization to unseen text, probes, or real tool output.
+- Whiskers scores are teacher labels, not relevance judgments. Agreement can reflect position effects or other teacher preferences; it does not establish fewer re-reads, better task outcomes, or acceptable tool-call latency.
+- The new cross-encoder was exercised offline with tiny synthetic pairwise and pointwise runs, including save and reload; no corpus-scale cross-encoder quality or speed numbers are reported. Existing `.pt` files predate tokenizer metadata and used a process-salted Python hash that could also map text to padding token 0. Their original token mapping cannot be recovered from the checkpoints; train a new checkpoint to use the versioned loader.
 
-## A bug worth recording
+## Reproduce offline
 
-The first run of this comparison reported Spearman -0.08 to -0.19 and *identical* numbers across every
-`lr`, `lam` and epoch setting. That was not a finding. `fit()` updated duplicate feature indices with
-`lr * err * wt^2` over ~100 unnormalised trigram features, which diverged to NaN within a few epochs; every
-weight was NaN, every prediction tied, and the ranking fell back to position order — which is exactly the
-position-only baseline it was being compared against. `fit()` now merges duplicate indices, divides the
-gradient by the row's squared feature-weight sum, and raises `FloatingPointError` if a weight or prediction
-is not finite. `predict()` does the same.
-
-## What to change before trying again
-
-- **Bigger, less-redundant pools.** The 42-combination ceiling is the binding constraint. Sample items from
-  real tool output rather than seven hand-written pools.
-- **Score each request twice with a permuted item order.** Whiskers is position-sensitive, so the delta
-  between orderings cancels the request effect and is a cleaner relevance signal than the raw score.
-- **Pairwise loss within a request**, not pointwise regression on the absolute score.
-- **A real encoder.** Torch is installed on the RTX 5090; a small cross-encoder over (probe, source, item,
-  neighbours) is option B in `03-own-model.md`, and the 0.460 unseen-text number is the bar to beat.
-
-## Reproducing
+From `spotlight/model`, use the bundled snapshot (SHA-256 `d36aa67113725f7bddc1868134b9878ad5f5afa4165659079a70a495026fed56`). Write to separate output filenames; neither command calls a cloud service.
 
 ```sh
-SPOTLIGHT_DISTILL_SESSION=<uuid> python gen_data.py --out data.jsonl --requests 1500 --items 8
-python train.py --data data.jsonl --out model.json --holdout 0.15 --epochs 5 --lr 0.001
+python -B train.py --data data.jsonl --out model-rerun.json --holdout 0.15 --seed 0 --epochs 5 --lr 0.001 --lam 0.001
 ```
 
-`gen_data.py` appends and flushes per request and resumes from the row count, so a killed run costs one
-request. The bearer is re-read from `omp token stencil` on a 401.
+To run a new cross-encoder experiment on the **same** holdout, with PyTorch installed (CPU smoke tests used PyTorch `2.11.0+cu128`):
+
+```sh
+python -B crossenc.py --data data.jsonl --out crossenc-rerun.pt --holdout 0.15 --seed 0 --epochs 8 --lr 0.003 --batch 256 --loss pairwise
+```
+
+Use `--loss pointwise` and a different output path for the control. Both losses use intact requests, with the batch size as a target row count; a request larger than the target runs in its own batch. `crossenc.py` evaluates the reloaded checkpoint, not the in-memory training model. The seed controls the split, initialization, and batch order; PyTorch device and version differences can still affect numerical results.
+
+Run focused offline tests from `spotlight/model` with `python -B -m unittest test_training`.

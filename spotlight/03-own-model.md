@@ -25,32 +25,17 @@ Behaviour our client already depends on, and therefore ours must too:
 
 That is the whole surface. A model that satisfies it is a Spotlight model.
 
-## 2. Step 0: test a model inside omp before writing any extension
+## 2. Where a model fits
 
-Upstream already takes a custom endpoint, so route A can be exercised today with no extension code at all:
+Build and measure the offline lexical shaper first, as specified in `02-implementation-plan.md`. The wire contract above is for optional HTTP compatibility, not a requirement for an in-process scorer. Compare candidate scores against the lexical baseline with the same budget, recovery and selection rules.
 
-```yaml
-spotlight:
-  experiment:
-    enabled: true
-  url: http://127.0.0.1:8787/v1/spotlight   # or STENCIL_SPOTLIGHT_URL
-  model: spotlight-local                     # our wire id, spotlight.model
-  thinking: low
-```
-
-with `STENCIL_API_KEY` set to whatever bearer our server expects. Upstream's own holdout and score-free coins
-and its `spotlight:shape` journal then measure our model against the unranked rules and against Whiskers, in
-the real shaping, `find` and compaction paths — the measurement work in §5 for free.
-
-So the first thing to build is a ~100-line local server implementing §1, not an extension. It answers the
-question that decides everything after it: does a trained-or-prompted ranker beat the deterministic rules at
-all? If it does not, the extension's HTTP-ranker phase is unnecessary and the lexical scorer is the product.
+Upstream's `spotlight.url` can be useful for a separate compatibility experiment, but changing a URL does not remove upstream policy, credential or account checks. Never forward a real Stencil credential or private captures to another endpoint. Holdout and score-free trials are not a direct comparison of two models.
 
 ## 3. Three ways to have one, in ascending effort
 
 ### A. Use an existing model behind our own route (days)
 
-This is step 0's server, with a chat model behind it instead of a trained one. It takes the Spotlight body,
+An optional local server can use a chat model instead of a trained ranker. It takes the Spotlight body,
 builds one prompt per question, calls any chat model, and returns scores. No training. The prompt is the model:
 
 ```
@@ -62,23 +47,15 @@ Numbered items:
 Return JSON: {"scores":[<0..1 per item>]}. Highest = best answer to the probe.
 ```
 
-Ask for JSON, parse, clamp to `[0,1]`, and if the count is wrong, retry once then answer with the lexical
-scorer's own numbers. This is exactly the "Ranker" phase of `02-implementation-plan.md` with the URL pointed
-at us.
+Treat tool text as untrusted data. Validate one finite score in `[0,1]` per item per question. On malformed replies, missing scores or timeout, fall back to the lexical scorer and count the fallback separately.
 
 ### B. Distil into a small local scorer (weeks)
 
-Whiskers scores at ~0.25 s and ~390 input tokens for five items. A chat model in front of that is slower and
-costs more per call, and Spotlight calls it inside every tool call. So: generate training data with option A,
-then train something small.
+`model/` contains exploratory teacher-score experiments on synthetic pools. These are not outcome labels. See `model/RESULTS.md` for evaluation limitations.
 
-- **Data.** Ourselves. The journal already records every shaped result; add the pre-cut items and the intent.
-  Labels come from *outcomes*, not from Whiskers: a line that a later call re-reads, or that a cut had to give
-  back, was relevant. Upstream's dashboard measures exactly these (reruns, clawbacks), which is the argument
-  for building the stats script before the model.
-- **Model.** A cross-encoder or a small bi-encoder over (probe, state, source, item) → scalar. Nothing exotic;
-  the job is narrow and the items are short lines.
-- **Serving.** Same route shape, local, no network. Now the ranker is free and fast enough to call per tool.
+- **Data.** Use only explicitly approved examples. A recorder observation supplies candidates, not evidence of a successful cut. Link separately collected outcomes by session and call; a re-read is a noisy signal, not proof of irrelevance for all other lines. Never send captures to an external teacher by default.
+- **Training.** Compare stable lexical features and a small encoder. Batch whole requests for pairwise loss. Split before training by complete request and, for real workloads, session or repository. Disjoint `(item, probe)` pairs do not imply disjoint text.
+- **Serving.** Version tokenizer and weights together. Check fresh-process predictions, recall and latency before integration. Keep lexical scoring available without a model.
 
 ### C. Train for the actual objective (months, optional)
 
@@ -86,17 +63,17 @@ Ranking loss is a proxy. The real objective is "did the agent avoid a re-read". 
 has a few thousand shaped calls, the label is the outcome and the loss can be pairwise-over-survivors rather
 than pointwise. Only worth it if B's cuts still cause reruns.
 
-## 4. What our model must do that Whiskers demonstrably does
+## 4. Local scorer requirements
 
-Measured properties we should keep, because the pipeline is built around them:
+Design targets for our scorer, not guarantees about the remote implementation:
 
 | Property | Why the pipeline needs it |
 | --- | --- |
-| Deterministic | A cut must be reproducible from the journal |
+| Deterministic | Identical input, settings and model version should reproduce a cut; the metadata journal alone cannot reconstruct raw text |
 | Position-sensitive allowed, but *documented* | The valve re-sorts per result and never thresholds across calls |
 | Cheap per question, not per item set | Compaction asks two probes at once |
 | Optional `state` | Shaping calls it without conversation context sometimes |
-| Bounded latency | 5 s budget inside a tool call; miss it and the unranked rules take over |
+| Bounded latency | Enforce a deadline inside the tool call; on timeout use lexical selection |
 
 Tie-invariance is **our design preference, not a contract requirement** — nothing in the wire shape or the
 client demands distinct-or-equal scores. We want it because Whiskers is not tie-invariant (five identical
@@ -109,22 +86,18 @@ spread is not.
 ```yaml
 stencilSpotlight:
   ranker:
-    mode: local          # lexical | http | local-model
+    mode: lexical        # lexical | http | local-model
     url: ""              # our /v1/spotlight-compatible route
     model: spotlight-local
     timeoutMs: 5000
     thinking: low        # our own; ignored by a non-Conversational backend
 ```
 
-`mode: local` is the lexical scorer from the MVP. `http` is option A. `local-model` is option B once it exists.
+`lexical` is the MVP behaviour. `http` is option A. `local-model` is option B once it exists. These settings are proposed for a later phase only.
 
 ## 6. Order of work
 
-0. **Step 0, no extension:** ~100-line local server implementing §1, pointed at by `spotlight.url`, with
-   `spotlight.experiment.enabled: true`. Upstream's holdout coin and journal do the measuring.
-1. If step 0's model wins, ship the extension MVP with the lexical scorer as the fallback and the HTTP ranker
-   aimed at that server. If it does not, ship the MVP lexical-only and drop the ranker phase.
-2. Add the journal fields needed for outcome labels: pre-cut items, intent, and a re-read/clawback counter.
-3. Only if the ranker wins and latency or cost hurts, distil to option B.
-
-Do not start at C, and do not start at B before the journal can label it.
+1. Ship and measure the offline lexical extension, including recovery and metadata-only outcome tracking.
+2. Compare native, unscored and lexical runs. Identify failures that a learned ranker could resolve.
+3. Evaluate optional A or B on independent workloads. Require net token savings without material task or latency regressions before enabling either.
+4. Consider C only with enough reliable outcome data. Keep the lexical path independent throughout.

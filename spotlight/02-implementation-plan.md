@@ -1,115 +1,61 @@
-# Plan: our own Spotlight, native to OMP
+# Plan: local Spotlight for OMP
 
-Goal: a local tool-output shaper loaded as an OMP extension. Same contract as upstream Spotlight — rewrite the
-model-facing tool text, leave coordinates behind, degrade to deterministic rules — but no Stencil Cloud, no
-experiment scaffolding, and no dependence on omp's internal module layout.
+The goal is to reduce total model context without losing evidence or increasing failed tasks. The default extension must work offline, without a Stencil credential, a trained model, or OMP's Spotlight experiment. It is a **tool-result shaper**, not a replacement for OMP's internal `find` ranking or compaction.
 
-The MVP is four things: a size gate, a line cap, seen-collapse, and a lexical window, with a spill file and a
-read-back footer. Everything else upstream carries exists to *measure a cloud ranker*; we add it only if the
-MVP earns it.
+## 0. What exists and what comes next
 
-## 0. What the extension API gives us, and the one real gap
+- `extension/spotlight-train.ts` is an optional observer. It does not shape results, label examples, or send them for training. Its observations are the text at its handler, not necessarily the final text the model sees. Do not enable collection just to run the shaper.
+- `model/` contains synthetic-data experiments, not a production scorer. See `model/RESULTS.md` before interpreting historical numbers. No checkpoint is required for the MVP.
+- **Next deliverable:** a separate `extension/spotlight-ext.ts` factory with deterministic shaping, recovery and a metadata-only journal. This file and the runtime acceptance checks below are planned, not shipped. Implement one vertical slice with `grep` before enabling other tools.
 
-`tool_result` rewrites `content`/`details`/`isError` after a tool runs (handlers run in load order, 30 s
-budget); `tool_call` can block, revise input or add context; `before_agent_start` appends system-prompt
-guidance; `appendEntry`/`getBranch` journal and restore; `registerTool`/`registerCommand`/`pi.exec`/`ctx.ui.*`
-are all there.
+## 1. Extension boundary
 
-The gap that decides the design: **an extension cannot turn off pi's `read` summarizer or the bash minimizer.**
-Upstream's experiment does exactly that (`read.summarize.*`, `shellMinimizer.*` off for the session) so it sees
-the whole file. We do not. Concretely, with default settings:
+Use a default-exported factory and the public `tool_result` hook. Return only changed content; preserve `details`, `isError`, block ordering and all non-text data. Initially bypass mixed results entirely. Do not shadow `read` or depend on internal OMP modules. At integration time verify the actual events, handler order and session hooks on the installed OMP version; a local TypeScript interface cannot verify loading.
 
-- `read.defaultLimit` is 300 lines, and `read.summarize.enabled` is true, so a whole-file code read arrives
-  already outlined and paged. Our shaper sees the page, not the file.
-- `tools.artifactSpillThreshold` is 50 KB, so oversized `bash` output arrives as head + a spill pointer.
+OMP may already have outlined or paged `read`, minimised shell output or spilled an artifact. We can recover only the **received text**, never the unseen original file. Check truncation metadata, pagination notices and existing cut/spill markers; character count alone cannot identify a partial result. Pass ambiguous or already-shaped results through unchanged. Run with upstream Spotlight disabled; bypass on a detected conflict. Do not assume an extension can change upstream settings.
 
-That is not fatal — the valve, seen-collapse and line cap are all text-level and work on whatever we are handed
-— but it does cap the value, and it decides open question (b) below.
+OMP 19.8.2's [loader](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/coding-agent/src/extensibility/extensions/loader.ts#L98-L101) expects a callable module or default export. The [result event](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/coding-agent/src/extensibility/shared-events.ts#L380-L395) includes effective `input` and `toolCallId`, but the [agent loop](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/agent/src/agent-loop.ts#L3439-L3485) extracts `i` before interception. Capture `tool_execution_start.intent` from the [lifecycle mirror](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/coding-agent/src/extensibility/extensions/lifecycle-mirror.ts#L160-L188) and join it to [tool_result](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/coding-agent/src/extensibility/extensions/wrapper.ts#L703-L727) by session and call ID. Bound pending entries, consume on every result including skips, and clear abandoned calls on execution end and lifecycle changes. Fall back to search terms or file name, not the tool name. With no useful terms, still produce a stable head/tail and diagnostic window.
 
-## 1. Architecture
+## 2. Deterministic MVP
 
-```
-extension/
-  index.ts        register(): handlers, settings, opt-outs
-  context.ts      per-session CallContext (intent from the call's own `i`, recent commands)
-  score.ts        lexical scorer: intent-word overlap x inverse line frequency, + high-signal bonus
-  shape/
-    cap.ts        400-char line cap
-    seen.ts       seen-set and ↺ :A-B collapse
-    valve.ts      budget window: head+tail, then best-first with neighbours, bracket-aware
-    markers.ts    … [A-B], footer, spill writer
-  journal.ts      appendEntry entries
-  prompts/        the "read narrowly" system-prompt rule
-```
+1. **Gate.** Off by default. Start with an explicit tool allowlist. Bypass errors, empty/non-text or mixed content, raw and bounded reads, instruction files, internal URLs, `local://` artifacts, and every read of our own spill directory (including aliases and range selectors). Preserve existing notices. Skip small results. Fail open on uncertain eligibility.
+2. **Map coordinates before editing.** Keep the received text verbatim. Each displayed line maps to one or more 1-based lines in that text. Keep file headings and original `path:line` prefixes distinct from spill coordinates. For example, spill line 8 can describe source line 900. Never tell the agent to read source line 8 in that case.
+3. **Cap and collapse.** For lines over 400 characters retain 280 plus a visible truncation marker. Collapse runs of previously shown lines to `↺ :A-B`, never the last command line. Key seen state by session, branch, source identity, coordinates and content; skip collapse without reliable identity. Remember only text actually returned, not omitted lines or clipped suffixes. Bound memory and invalidate on edits, compaction, branch changes, session switches and restoration. Concurrent calls must not mark each other's pending cuts as seen.
+4. **Select a window.** Reserve head, tail, relevant file headings and diagnostics. Rank remaining lines by intent-word overlap weighted by inverse line frequency, with stable line-index ties. Include neighbours and look past bracket-only lines for the signature. Emit in original order with `… [A-B]` for gaps. A scorer only selects survivors; it never decides whether recovery is available.
+5. **Check the rendered result.** Include headings, all markers, newlines and the full footer in the budget. Require at least 200 characters of net savings. If mandatory context cannot fit, the cut is ambiguous or there is no worthwhile saving, return the original without changing seen state.
+6. **Persist before publishing.** Every lossy transformation, including cap-only and collapse-only results, requires a successful spill. Use a private per-user directory outside the checkout, per-session isolation and generated unique filenames, not raw input paths or IDs. Write exclusively to a private temporary file and atomically publish on the same filesystem. Never overwrite another call's output. If storage, access or publication fails, return the original. Finish with `[cut: <absolute path>]` and explain `<path>:A-B:raw` recovery in the agent guidance. Verify the path works with OMP's actual access policy and Windows selectors. Recovery must not trigger another cut.
+7. **Journal outcomes.** Append a `stencil.spotlight` entry with session/branch and call identity, tool, input/output character counts, decisions, retained/omitted spans, elapsed time and an opaque spill ID. Record bypass and failure reasons without text, commands or credentials. Link follow-up range reads and repeated calls to the original cut; distinguish observed recovery from inferred reruns. Journal failures must not fail a tool. Raw training capture is separately consented, never a prerequisite.
 
-Three types carry the design: a **View** (lines + spans back to source coordinates), a **scorer**
-(`(items, ctx) => number[] | null`), and a **journal**. Everything else is pure functions over those.
+Keep spills across shutdown for resumed sessions. Enforce bounded retention by age and bytes, prune only owned expired files, protect active sessions and report expired recovery references honestly. Never promise indefinite recovery. If a new spill would exceed quota and nothing can be safely pruned, bypass the cut.
 
-## 2. MVP
-
-1. **Size gate.** Skip `isError`, images-only results, opted-out tools, and anything under budget (start at
-   3,900 chars / 40 lines, matching upstream).
-2. **Line cap.** Lines over 400 chars keep 280.
-3. **Seen-collapse.** Keep a per-session set of lines we have already shown; runs of them become `↺ :A-B`.
-   Never collapse the last line of command output.
-4. **Lexical window.** Over budget: head and tail first, then best-first by score with neighbours, looking past
-   bracket-only lines so a signature shows above its `{`. Gaps are `… [A-B]`.
-5. **Spill + footer.** Write the original to `<agentDir>/spotlight/<sessionId>/<callId>.txt` and end with
-   `[cut: <path>]`, so the model can read the hidden range back.
-6. **Journal.** `appendEntry("stencil.spotlight", { toolCallId, tool, inChars, outChars, steps })`.
-
-Acceptance: a long `grep` result comes back cut, with coordinates, and the hidden range is readable from the
-spill path. That is the whole product; the rest is tuning.
-
-## 3. Later phases, in the order they pay off
-
-| Phase | Adds | Only when |
-| --- | --- | --- |
-| Structure | keep `# dir/` / `## file` headings, `git log` commit headers, fill small gaps | cuts start hiding the thing that names a line |
-| Layers | source outline, doc folding, test-run folding, lossless dump compaction | a specific tool's output dominates the savings table |
-| A/B coins | holdout 0.05, score-free 0.15 | we want to know whether a layer earns its markers |
-| Ranker | optional HTTP scorer behind the same `{state, source, items, questions, model}` shape, so a Whiskers-compatible endpoint drops in by URL | the lexical scorer's cuts start causing reruns |
-| Compaction | `session_before_compact` ranking regions | context pressure shows up in real sessions |
-| Stats | a script over our own journal: savings, reruns, clawbacks | after two layers exist, not before |
-
-## 4. Settings
+## 3. Proposed settings (not an installed OMP schema)
 
 ```yaml
 stencilSpotlight:
   enabled: false
-  tools: ["*"]
+  tools: [grep]
   budget: { search: 2600, other: 3900, program: 7800 }
   lineCap: 400
   minSavingChars: 200
-  spillDir: ""        # default <agentDir>/spotlight
+  spillDir: ""  # private per-user default
 ```
 
-No `holdout`, `scoreFree`, `ranker`, `thinking` or `timeoutMs` in v1; they arrive with their phases.
+Budgets are rendered character ceilings for applied cuts, not token estimates. Expand the allowlist only after tool-specific fixtures pass. No ranker URL, experiment coins or model settings in v1.
 
-## 5. Decisions
+## 4. Acceptance gates
 
-**(b) settled: do not wrap `read`.** Registering a same-named tool that calls `ctx.invokeTool` would let us
-shape the whole file, but it also means owning `read`'s selector parsing, `:raw` semantics, URL handling and
-`local://` paging — a large surface for one tool's benefit, and it breaks the moment omp changes `read`. Ship
-the generic `tool_result` shaper first. Revisit only if the savings table shows `read` dominating and the page
-cap is what is hurting.
-
-**(a) settled: lexical only in v1.** The HTTP ranker is a phase, not a dependency.
-
-Remaining: where the spill dir lives (default `<agentDir>/spotlight`, pruned on `session_shutdown`).
-
-## 6. Risks
-
-| Risk | Mitigation |
+| Scenario | Required evidence |
 | --- | --- |
-| We shape text omp already truncated, so we cut a cut | Compare `inChars` against the spill threshold; skip results already at the cap |
-| Two shapers fighting a future upstream experiment | Opt out when `spotlight.experiment.enabled` is true |
-| Spill files pile up | Per-session dir, pruned on `session_shutdown` |
-| 30 s handler budget | No network in v1; the work is pure string handling |
-| Subagents share module state | All per-session state inside the factory, keyed by session id |
+| Load and disable | A real OMP session loads the default factory; disabled, small, error, raw, mixed, pre-cut and excluded results are unchanged. |
+| Large search | A known middle match retains its filename and context, output fits the budget including footer, and each omitted range reads back exactly from the spill. |
+| Lossy edge cases | Cap-only and repeated-line cuts are recoverable; unrelated identical lines remain visible; the final command line survives. |
+| Recovery | Read a spill normally and by raw range without a nested spill. Resume a session and recover before expiry. |
+| Failure | Denied write, quota exhaustion, failed publication or unusable recovery path returns the original without stale seen entries. |
+| Isolation | Interleaved calls, cancellation, edits, compaction, branch changes and session switches cannot cross-contaminate intent or seen state. |
+| Offline operation | Run without network, model files or Stencil credentials. No capture unless independently enabled. |
 
-## 7. First concrete step
+## 5. Measure before adding a model
 
-One file, `spotlight-ext.ts`, loaded with `omp --no-extensions -e ./spotlight-ext.ts`: size gate, line cap,
-seen-collapse, lexical window, spill, footer, journal. Run it against a real session and look at the journal
-before adding anything.
+Replay the same representative tasks with native OMP, a fixed window without scoring, and the lexical MVP. Keep upstream settings, tool budgets and task inputs fixed. Measure total model tokens including markers, retries and recovery, relevant-line recall at budget, re-reads, clawbacks, task completion, recovery success, p50/p95 added latency and fallback frequency. Require positive net savings, successful recovery for every tested cut and no material task-quality regression before broadening use.
+
+Only then compare a learned scorer on the same workloads. Keep complete requests together, hold out whole sessions/repositories for real generalisation claims, and test checkpoint reload in a fresh process. Teacher agreement is a diagnostic, not the release criterion. A timeout, invalid score vector or unavailable model must fall back to lexical selection. HTTP scoring, richer structural folding, compaction and dashboards are separate decisions driven by observed failures or savings, not prerequisites.
