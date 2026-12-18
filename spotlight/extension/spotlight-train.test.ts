@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import spotlightTrain from "./spotlight-train";
+
+type Handler = Parameters<Parameters<typeof spotlightTrain>[0]["on"]>[1];
+const text = "export function connect() {\n\treturn openConnection();\n}";
+const file = "src/client.ts";
+
+function fixture(enabled = true, defaultOut = false, outsideCheckout = false) {
+	const root = mkdtempSync(join(outsideCheckout ? tmpdir() : process.cwd(), ".spotlight-train-test-"));
+	const cwd = join(root, "workspace");
+	const home = join(root, "profile");
+	const out = join(root, "recording.jsonl");
+	mkdirSync(join(cwd, "src"), { recursive: true });
+	writeFileSync(join(cwd, file), text);
+	const env = {
+		SPOTLIGHT_TRAIN: enabled ? "1" : undefined,
+		SPOTLIGHT_TRAIN_OUT: defaultOut ? undefined : out,
+		SPOTLIGHT_TRAIN_MIN: "5",
+		HOME: home,
+		USERPROFILE: home,
+	};
+	const handlers = new Map<string, Handler>();
+	const warnings: string[] = [];
+	let session = "session-original";
+	const ctx = {
+		cwd,
+		agent: { id: "Main", name: "main", kind: "main" as const, depth: 0 },
+		hasUI: true,
+		ui: { notify: (message: string) => warnings.push(message) },
+		sessionManager: { getSessionId: () => session },
+	};
+	const emit = (type: string, fields: Record<string, unknown> = {}) => handlers.get(type)?.({ type, ...fields }, ctx);
+	return {
+		cwd,
+		home,
+		out,
+		warnings,
+		setSession(id: string) { session = id; },
+		load() {
+			const previous = Object.keys(env).map(key => [key, process.env[key]] as const);
+			try {
+				for (const [key, value] of Object.entries(env)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+				spotlightTrain({ on: (type, handler) => { handlers.set(type, handler); } });
+			} finally {
+				for (const [key, value] of previous) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			}
+		},
+		emit,
+		start(intent: string, fields: Record<string, unknown> = {}) {
+			emit("tool_execution_start", { toolCallId: "call-original", toolName: "read", args: { path: file }, intent, ...fields });
+		},
+		result(fields: Record<string, unknown> = {}) {
+			emit("tool_result", {
+				toolCallId: "call-original",
+				toolName: "read",
+				input: { path: file },
+				content: [{ type: "text", text }],
+				details: { resolvedPath: join(cwd, file) },
+				isError: false,
+				...fields,
+			});
+		},
+		rows(path = out) {
+			return readFileSync(path, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+		},
+		close() {
+			try { emit("session_shutdown"); }
+			finally { rmSync(root, { recursive: true, force: true }); }
+		},
+	};
+}
+
+test("loading alone does not record even with an output path configured", () => {
+	const f = fixture(false);
+	try {
+		f.load();
+		f.result();
+		assert.throws(() => statSync(f.out), { code: "ENOENT" });
+	} finally { f.close(); }
+});
+
+test("default capture is outside the workspace and owner-only on POSIX", () => {
+	const f = fixture(true, true, true);
+	try {
+		f.load();
+		f.result();
+		const dir = join(f.home, ".omp", "spotlight-training");
+		const paths = readdirSync(dir);
+		assert.equal(paths.length, 1);
+		const path = join(dir, paths[0]);
+		assert.equal(f.rows(path)[0].text, text);
+		assert.deepEqual(readdirSync(f.cwd), ["src"]);
+		if (process.platform !== "win32") {
+			assert.equal(statSync(dir).mode & 0o077, 0);
+			assert.equal(statSync(path).mode & 0o077, 0);
+		}
+	} finally { f.close(); }
+});
+
+test("default destination never places captures in another Git checkout", () => {
+	const f = fixture(true, true);
+	try {
+		mkdirSync(join(f.home, ".git"), { recursive: true });
+		f.load();
+		f.result();
+		assert.throws(() => statSync(join(f.home, ".omp")), { code: "ENOENT" });
+		assert.match(f.warnings.join("\n"), /capture file/);
+	} finally { f.close(); }
+});
+
+test("pairs traced intent with effective call arguments and pseudonymous session metadata", () => {
+	const f = fixture();
+	try {
+		f.load();
+		f.start("Locate connection factory: Find the helper called by connect");
+		f.result({ input: { path: `${file}:22-26:raw`, token: "fixture-must-not-appear", format: { private: true } } });
+		f.result({ toolCallId: "other-call" });
+		f.setSession("another-original-session");
+		f.result();
+		const [first, second, third] = f.rows();
+		assert.equal(first.intent, "Locate connection factory: Find the helper called by connect");
+		assert.deepEqual(first.args, { path: "src/client.ts:22-26:raw" });
+		assert.equal(first.source, "read src/client.ts:22-26:raw");
+		assert.equal(first.lines, 3);
+		assert.equal(second.intent, "Read src/client.ts");
+		assert.equal(second.sessionId, first.sessionId);
+		assert.notEqual(second.callId, first.callId);
+		assert.notEqual(third.sessionId, first.sessionId);
+		assert.notEqual(third.callId, first.callId);
+		assert.doesNotMatch(JSON.stringify(first), /session-original|call-original|fixture-must-not-appear/);
+	} finally { f.close(); }
+});
+
+test("malformed, sensitive, nonlocal, nested, mixed-media and oversized results are not persisted", () => {
+	const f = fixture();
+	try {
+		f.load();
+		const secret = [{ type: "text", text: 'const API_KEY = "fake-key-value";' }];
+		const alias = "src/alias.ts";
+		const privateTarget = join(f.cwd, "src", ".env");
+		writeFileSync(privateTarget, text);
+		linkSync(privateTarget, join(f.cwd, alias));
+		const ignored = [
+			{ isError: undefined }, { isError: true }, { toolCallId: 7 }, { input: null },
+			{ toolName: "bash" }, { toolName: "eval" }, { toolName: "edit" }, { parentToolCallId: "parent" },
+			{ input: { path: "src/.env:3-4" } }, { input: { path: "https://example.invalid/src/client.ts" } },
+			{ input: { path: "local://7.log" } }, { input: { path: "../workspace/src/client.ts" } },
+			{ input: { path: "src/client.ts;src/private.ts" } }, { details: { resolvedPath: "outside" } },
+			{ input: { path: alias }, details: { resolvedPath: join(f.cwd, alias) } },
+			{ content: secret }, { content: [{ type: "text", text: 42 }] },
+			{ content: [{ type: "text", text: 'const APP_TOKEN = "fake-value";' }] },
+			{ content: [{ type: "text", text }, { type: "image", data: "AA==", mimeType: "image/png" }] },
+			{ content: [{ type: "text", text: "a line\n".repeat(2400) }] },
+		];
+		for (const fields of ignored) f.result(fields);
+		assert.throws(() => statSync(f.out), { code: "ENOENT" });
+		f.result();
+		assert.equal(f.rows().length, 1);
+		assert.equal(f.rows()[0].text, text);
+	} finally { f.close(); }
+});
+
+test("grep requires a named safe matched file and keeps only ranking-relevant arguments", () => {
+	const f = fixture();
+	try {
+		f.load();
+		const fields = {
+			toolName: "grep",
+			input: { path: file, pattern: " connect\\( ", case: false, gitignore: true, skip: 1, private: "never" },
+			details: { files: [file], cwd: f.cwd },
+		};
+		f.result({ ...fields, details: { files: [".env"], cwd: f.cwd } });
+		f.result({ ...fields, input: { path: "src/**", pattern: "connect" } });
+		f.result({ ...fields, input: { path: file, pattern: "Authorization: Bearer fake-test-value" } });
+		f.result(fields);
+		const [row] = f.rows();
+		assert.match(row.intent, /Find matches for .*connect/);
+		assert.deepEqual(row.args, { path: file, pattern: " connect\\( ", case: false, skip: 1 });
+		assert.equal(f.rows().length, 1);
+	} finally { f.close(); }
+});
+
+test("skipped, failed, mismatched and abandoned calls cannot supply stale intent", () => {
+	const f = fixture();
+	try {
+		f.load();
+		for (const finish of [
+			() => f.result({ content: [{ type: "text", text: "x" }] }),
+			() => f.result({ isError: true }),
+			() => f.result({ toolName: "bash" }),
+			() => f.emit("tool_execution_end", { toolCallId: "call-original", toolName: "read", result: {}, isError: true }),
+			() => f.emit("turn_end"),
+			() => f.emit("session_switch"),
+		]) {
+			f.start("Stale intent should not survive");
+			finish();
+			f.result();
+		}
+		f.start("Authorization: Bearer fake-test-value");
+		f.result();
+		assert.deepEqual(f.rows().map(row => row.intent), Array(7).fill("Read src/client.ts"));
+	} finally { f.close(); }
+});
+
+test("existing output is unchanged and failure is surfaced without values or repeats", () => {
+	const f = fixture();
+	try {
+		writeFileSync(f.out, "existing data");
+		f.load();
+		f.result();
+		f.result();
+		assert.equal(readFileSync(f.out, "utf8"), "existing data");
+		assert.equal(f.warnings.length, 1);
+		assert.match(f.warnings[0], /Spotlight training recorder/i);
+		assert.ok(!f.warnings[0].includes(f.out));
+		assert.ok(!f.warnings[0].includes(text));
+	} finally { f.close(); }
+});
+
+test("capture stops at its byte cap without writing a partial row", () => {
+	const f = fixture();
+	try {
+		f.load();
+		const content = [{ type: "text", text: "é benign source line\n".repeat(750) }];
+		for (let index = 0; index < 1200; index++) f.result({ content });
+		assert.match(f.warnings.join("\n"), /16 MiB/);
+		const size = statSync(f.out).size;
+		assert.ok(size <= 16 * 1024 * 1024);
+		assert.equal(f.rows().at(-1).text, content[0].text);
+		f.result();
+		assert.equal(statSync(f.out).size, size);
+	} finally { f.close(); }
+});

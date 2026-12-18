@@ -1,111 +1,273 @@
-/**
- * Spotlight recorder: an OMP extension that logs every tool result the agent sees, so we can train our own
- * scorer on real calls instead of synthetic pools.
- *
- * It does not shape anything. It watches `tool_result`, keeps the text the model is about to get, and writes
- * one JSONL row per call to the path in SPOTLIGHT_TRAIN_OUT. A separate script turns those rows into the
- * {state, source, items, questions} bodies gen_data.py sends to Whiskers, which is what makes the labels
- * real: the items are what a tool actually returned, and the probe is the call's own intent.
- *
- * Install:  omp -e ./spotlight/extension/spotlight-train.ts
- * Env:      SPOTLIGHT_TRAIN_OUT   where to append rows (default ./spotlight-train.jsonl)
- *           SPOTLIGHT_TRAIN_MIN   minimum chars before a result is recorded (default 400)
- */
+/** Opt-in local training capture for OMP 19.8.2. It never changes or uploads a tool result. */
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { closeSync, ftruncateSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-/**
- * The slice of the extension API this file uses. The real `ExtensionAPI` lives in
- * `@oh-my-pi/pi-coding-agent`, which is not resolvable from this checkout; declaring the two members we
- * call keeps the file typechecked here and still matches the runtime contract.
- */
+// Structural slice of OMP's API; its TypeScript package is not a dependency of this checkout.
+interface ExtensionContext {
+	cwd: string;
+	agent: { kind: "main" | "sub" };
+	hasUI: boolean;
+	ui: { notify(message: string, type: "warning"): void };
+	sessionManager: { getSessionId(): string };
+}
+
+type EventName =
+	| "tool_execution_start" | "tool_execution_end" | "tool_result" | "turn_end" | "agent_end"
+	| "session_start" | "session_clear" | "session_switch" | "session_branch" | "session_shutdown";
 interface ExtensionAPI {
-	on(event: "tool_call", handler: (event: unknown) => void): void;
-	on(event: "tool_result", handler: (event: unknown) => Promise<void> | void): void;
+	on(event: EventName, handler: (event: unknown, ctx: ExtensionContext) => void): void;
 }
 
-const OUT = process.env.SPOTLIGHT_TRAIN_OUT ?? "spotlight-train.jsonl";
-const MIN_CHARS = Number(process.env.SPOTLIGHT_TRAIN_MIN ?? "400");
+type Tool = "read" | "grep";
+type CallArgs = { path: string; pattern?: string; case?: boolean; skip?: number };
 
-/** Tools whose results are worth recording: the ones Spotlight would shape. */
-const RECORD_TOOLS: Record<string, true> = {
-	read: true,
-	bash: true,
-	eval: true,
-	grep: true,
-	find: true,
-	glob: true,
-	edit: true,
-	task: true,
-	wait: true,
+const MAX_TEXT = 16_384;
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING = 128;
+const TEXT_EXTENSIONS: Record<string, true> = {
+	".c": true, ".cc": true, ".cpp": true, ".cs": true, ".css": true, ".go": true, ".h": true,
+	".hpp": true, ".html": true, ".java": true, ".js": true, ".jsx": true, ".kt": true, ".lua": true,
+	".md": true, ".mdx": true, ".mjs": true, ".php": true, ".py": true, ".rb": true, ".rs": true,
+	".sh": true, ".sql": true, ".swift": true, ".ts": true, ".tsx": true, ".txt": true, ".vue": true,
 };
+const PRIVATE_PATH = /(?:^|[._-])(?:auth|credentials?|env|id_(?:rsa|dsa|ecdsa|ed25519)|keyrings?|passwords?|private|secrets?|sessions?|tokens?|node_modules)(?:[._-]|$)/i;
+const CREDENTIAL_CONTENT = [
+	/\b(?:bearer|basic)\s+[\w+/=.-]{3,}/i,
+	/(?<![a-z\d])(?:authorization|cookie|set-cookie|password|passwd|pwd|secret|(?:auth|access|session|refresh)?[_ -]?token|api[_ -]?key|(?:access|private|signing)[_ -]?key|client[_ -]?secret|credential)[\w.-]{0,48}["'`]?\s*[:=]\s*["'`]?(?![\s=:])\S/i,
+	/-----BEGIN [A-Z0-9 -]+-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_|github_pat_|sk[-_](?:live|test|proj)[-_]|sk-|xox[baprs]-|AIza)[\w-]{8,}/,
+	/\beyJ[\w-]{8,}\.[\w-]+\.[\w-]+|\b[a-f0-9]{32,}\b|\b(?=[A-Za-z0-9+/]{24,}[=\s"'`]|[A-Za-z0-9+/]{24,}$)(?=[A-Za-z0-9+/]*\d)(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{24,}/m,
+	/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|:\/\/[^/\s]+@|[?&](?:key|api_key|password|secret|access_token|token)=/i,
+	/\$\$SEC\d+\$\$|\[redacted|<redacted|(?:^|[\s"'`])(?:[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/]|\/(?:home|Users|root)\/)/im,
+];
 
-interface ToolCallEvent {
-	toolCallId?: unknown;
-	toolName?: unknown;
-	input?: unknown;
+function record(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+		? value as Record<string, unknown> : undefined;
 }
 
-interface ToolResultEvent {
-	toolCallId?: unknown;
-	toolName?: unknown;
-	isError?: unknown;
-	content?: unknown;
+function isTool(value: unknown): value is Tool {
+	return value === "read" || value === "grep";
 }
 
-function textOf(value: unknown): string {
-	if (!Array.isArray(value)) return "";
-	return value
-		.filter((part): part is { type?: unknown; text?: unknown } => typeof part === "object" && part !== null)
-		.filter(part => part.type === "text")
-		.map(part => String(part.text ?? ""))
-		.join("\n");
+function hasCredentials(value: string): boolean {
+	return CREDENTIAL_CONTENT.some(pattern => pattern.test(value));
 }
 
-function intentOf(event: ToolCallEvent): string {
-	const input = event.input;
-	if (typeof input === "object" && input !== null && "i" in input) {
-		const intent = input.i;
-		if (typeof intent === "string" && intent) return intent;
+function metadata(value: unknown, limit: number): string | undefined {
+	if (typeof value !== "string" || value.length > limit || /[\x00-\x1f\x7f]|:\/\//.test(value) || hasCredentials(value)) return;
+	return value.trim() ? value : undefined;
+}
+
+function within(root: string, path: string): string | undefined {
+	const local = relative(root, path);
+	return local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local) ? undefined : local;
+}
+
+function sourceFile(root: string, value: unknown): { target: string; source: string } | undefined {
+	if (typeof value !== "string" || value.length > 512) return;
+	const portable = value.replaceAll("\\", "/");
+	// Only OMP's numeric line selectors and :raw, not archive members or internal/remote URLs.
+	const match = /^(?<file>(?:[A-Za-z]:\/)?[^:]+)(?<selector>:(?:-?\d+(?:[-+]\d*)?(?:,-?\d+(?:[-+]\d*)?)*(?::raw)?|raw))?$/.exec(portable);
+	if (!match?.groups || portable.startsWith("//")) return;
+	const { file, selector = "" } = match.groups;
+	if (file.split("/").includes("..")) return;
+	const target = resolve(root, file);
+	const local = within(root, target);
+	if (!local || !Object.hasOwn(TEXT_EXTENSIONS, extname(local).toLowerCase())) return;
+	const source = local.replaceAll("\\", "/");
+	if (source.split("/").some(part => !/^[a-z\d_-][a-z\d._-]*$/i.test(part) || PRIVATE_PATH.test(part)) || hasCredentials(source)) return;
+	try {
+		// Refuse aliases that could redirect a safe-looking workspace path to sensitive material.
+		const actual = realpathSync(target);
+		if (relative(target, actual) !== "") return;
+		const stat = statSync(actual);
+		if (!stat.isFile() || stat.nlink !== 1) return;
+	} catch {
+		return;
 	}
-	return typeof event.toolName === "string" ? event.toolName : "";
+	return { target, source: source + selector };
 }
 
-export function register(pi: ExtensionAPI) {
-	// The intent of the call under way, keyed by tool call id, so a result can be labelled with what the
-	// agent was asking for. `i` is the intent field experiment sessions use; fall back to the tool name.
-	const intents = new Map<string, string>();
+function callArgs(tool: Tool, input: Record<string, unknown>, details: unknown, cwd: string): CallArgs | undefined {
+	let root: string;
+	try {
+		root = realpathSync(cwd);
+	} catch {
+		return;
+	}
+	const path = sourceFile(root, input.path);
+	if (!path) return;
+	const info = record(details);
+	if (tool === "read") {
+		if (typeof info?.resolvedPath !== "string" || !isAbsolute(info.resolvedPath) || relative(path.target, info.resolvedPath) !== "") return;
+		return { path: path.source };
+	}
+	const files = info?.files;
+	if (!Array.isArray(files) || files.length !== 1 || typeof files[0] !== "string" || relative(path.target, resolve(root, files[0])) !== "") return;
+	const pattern = metadata(input.pattern, 256);
+	if (!pattern) return;
+	return {
+		path: path.source,
+		pattern,
+		...(typeof input.case === "boolean" && { case: input.case }),
+		...(typeof input.skip === "number" && Number.isSafeInteger(input.skip) && input.skip >= 0 && { skip: input.skip }),
+	};
+}
 
-	pi.on("tool_call", event => {
-		const call = event as ToolCallEvent;
-		if (typeof call.toolCallId === "string") intents.set(call.toolCallId, intentOf(call));
+function captureText(content: unknown, minChars: number): string | undefined {
+	if (!Array.isArray(content) || content.length === 0 || content.length > 32) return;
+	const parts: string[] = [];
+	let chars = content.length - 1;
+	for (const part of content) {
+		const item = record(part);
+		if (item?.type !== "text" || typeof item.text !== "string") return;
+		chars += item.text.length;
+		if (chars > MAX_TEXT) return;
+		parts.push(item.text);
+	}
+	if (chars < minChars) return;
+	const text = parts.length === 1 ? parts[0] : parts.join("\n");
+	return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) || hasCredentials(text) ? undefined : text;
+}
+
+function id(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 256;
+}
+
+function openCapture(path: string, cwd: string, isDefault: boolean): number {
+	if (!isAbsolute(path) || /^(?:\\\\|\/\/)/.test(path) || path.replace(/^[a-z]:/i, "").includes(":") || extname(path).toLowerCase() !== ".jsonl") {
+		throw new Error("Invalid capture path");
+	}
+	const parent = dirname(path);
+	if (isDefault && within(realpathSync(cwd), parent) !== undefined) {
+		throw new Error("Default capture is in the workspace");
+	}
+	// Walk to the existing ancestor before mkdir so a symlink does not route creation elsewhere.
+	let existing = parent;
+	while (true) {
+		let actual: string;
+		try {
+			actual = realpathSync(existing);
+		} catch (error) {
+			const ancestor = dirname(existing);
+			if (!isDefault || (error as NodeJS.ErrnoException).code !== "ENOENT" || existing === ancestor) throw error;
+			existing = ancestor;
+			continue;
+		}
+		if (relative(existing, actual) !== "") throw new Error("Unsafe capture directory");
+		break;
+	}
+	if (isDefault) {
+		// A home directory can itself be in a Git checkout, including a linked worktree.
+		for (let folder = existing; ; folder = dirname(folder)) {
+			const marker = lstatSync(join(folder, ".git"), { throwIfNoEntry: false });
+			if (marker) throw new Error("Default capture is in a Git checkout");
+			if (dirname(folder) === folder) break;
+		}
+		if (existing !== parent) mkdirSync(parent, { recursive: true, mode: 0o700 });
+	}
+	const dir = statSync(parent);
+	// Windows file privacy depends on the directory's inherited ACL, not on POSIX modes.
+	if (!dir.isDirectory() || (process.getuid && (dir.uid !== process.getuid() || (dir.mode & (isDefault ? 0o077 : 0o022))))) {
+		throw new Error("Unsafe capture directory permissions");
+	}
+	return openSync(path, "wx", 0o600);
+}
+
+export default function spotlightTrain(pi: ExtensionAPI): void {
+	if (process.env.SPOTLIGHT_TRAIN !== "1") return;
+	const configuredOut = process.env.SPOTLIGHT_TRAIN_OUT;
+	const path = configuredOut ?? join(homedir(), ".omp", "spotlight-training", `spotlight-train-${randomUUID()}.jsonl`);
+	const configuredMin = Number(process.env.SPOTLIGHT_TRAIN_MIN ?? 400);
+	const minChars = Number.isSafeInteger(configuredMin) && configuredMin >= 1 && configuredMin <= MAX_TEXT ? configuredMin : 400;
+	const key = randomBytes(32);
+	const pseudonym = (...parts: string[]) => createHmac("sha256", key).update(JSON.stringify(parts)).digest("hex").slice(0, 32);
+	const pending = new Map<string, { tool: Tool; intent: string }>();
+	let fd: number | undefined;
+	let written = 0;
+	let stopped = false;
+
+	const stop = (ctx: ExtensionContext, warning?: string) => {
+		if (stopped) return;
+		stopped = true;
+		pending.clear();
+		if (fd !== undefined) {
+			try { closeSync(fd); }
+			catch { warning ??= "could not close its capture file"; }
+			fd = undefined;
+		}
+		if (!warning) return;
+		const message = `Spotlight training recorder stopped: ${warning}.`;
+		if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		else console.warn(message);
+	};
+
+	// OMP strips the traced `i` out of execution args before tool_call; execution_start exposes it separately.
+	pi.on("tool_execution_start", (value, ctx) => {
+		const event = record(value);
+		if (stopped || ctx.agent.kind !== "main" || event?.type !== "tool_execution_start" || !id(event.toolCallId)) return;
+		const session = ctx.sessionManager.getSessionId();
+		if (!id(session)) return;
+		const call = pseudonym("call", session, event.toolCallId);
+		pending.delete(call);
+		if (!isTool(event.toolName)) return;
+		const intent = metadata(event.intent, 512);
+		if (!intent) return;
+		if (pending.size >= MAX_PENDING) {
+			const oldest = pending.keys().next();
+			if (!oldest.done) pending.delete(oldest.value);
+		}
+		pending.set(call, { tool: event.toolName, intent });
 	});
 
-	pi.on("tool_result", async event => {
-		try {
-			const result = event as ToolResultEvent;
-			const tool = typeof result.toolName === "string" ? result.toolName : "";
-			if (!Object.hasOwn(RECORD_TOOLS, tool) || result.isError) return;
-			const text = textOf(result.content);
-			if (text.length < MIN_CHARS) return;
+	pi.on("tool_execution_end", (value, ctx) => {
+		const event = record(value);
+		if (stopped || ctx.agent.kind !== "main" || event?.type !== "tool_execution_end" || !id(event.toolCallId)) return;
+		const session = ctx.sessionManager.getSessionId();
+		if (id(session)) pending.delete(pseudonym("call", session, event.toolCallId));
+	});
+	for (const event of ["turn_end", "agent_end", "session_start", "session_clear", "session_switch", "session_branch"] as const) {
+		pi.on(event, (_event, ctx) => { if (ctx.agent.kind === "main") pending.clear(); });
+	}
+	pi.on("session_shutdown", (_event, ctx) => { if (ctx.agent.kind === "main") stop(ctx); });
 
-			const callId = typeof result.toolCallId === "string" ? result.toolCallId : null;
-			mkdirSync(dirname(OUT), { recursive: true });
-			appendFileSync(
-				OUT,
-				JSON.stringify({
-					at: Date.now(),
-					tool,
-					callId,
-					intent: (callId && intents.get(callId)) || "",
-					source: tool,
-					text,
-					lines: text.split("\n").length,
-				}) + "\n",
-			);
-			if (callId) intents.delete(callId);
+	pi.on("tool_result", (value, ctx) => {
+		const result = record(value);
+		if (stopped || ctx.agent.kind !== "main" || result?.type !== "tool_result" || !id(result.toolCallId)) return;
+		const session = ctx.sessionManager.getSessionId();
+		if (!id(session)) return;
+		const callId = pseudonym("call", session, result.toolCallId);
+		const started = pending.get(callId);
+		pending.delete(callId);
+		const tool = result.toolName;
+		const input = record(result.input);
+		if (!isTool(tool) || result.isError !== false || result.parentToolCallId !== undefined || !input) return;
+		const text = captureText(result.content, minChars);
+		if (!text) return;
+		const args = callArgs(tool, input, result.details, ctx.cwd);
+		if (!args) return;
+		const fallback = tool === "read" ? `Read ${args.path}` : `Find matches for ${args.pattern} in ${args.path}`;
+		const intent = ((started?.tool === tool ? started.intent : undefined) ?? metadata(input.i, 512))?.trim() ?? fallback;
+		const source = `${tool} ${args.path}`;
+		const lines = (text.match(/\n/g)?.length ?? 0) + 1;
+		const row = JSON.stringify({ at: Date.now(), tool, callId, sessionId: pseudonym("session", session), intent, source, args, text, lines }) + "\n";
+		const bytes = Buffer.byteLength(row);
+		if (written + bytes > MAX_FILE_BYTES) {
+			stop(ctx, "capture reached its 16 MiB limit");
+			return;
+		}
+		try {
+			fd ??= openCapture(path, ctx.cwd, configuredOut === undefined);
+			if (writeSync(fd, row) !== bytes) throw new Error("Incomplete capture write");
+			written += bytes;
 		} catch {
-			// A recorder that throws would block the tool; never let one do that.
+			if (fd !== undefined) {
+				try { ftruncateSync(fd, written); }
+				catch { /* A failed device may not allow rolling back a partial row. */ }
+			}
+			stop(ctx, "could not create or write a private capture file");
 		}
 	});
 }
