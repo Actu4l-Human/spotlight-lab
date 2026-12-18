@@ -40,10 +40,10 @@ test("OMP grep keeps the rare middle match and its raw spill range is recoverabl
 		const cwd = join(root, "workspace");
 		const home = join(root, "home");
 		const agentDir = join(home, ".omp", "agent");
-		const spillDir = join(root, "spills");
+		const spillDir = join(home, "spills");
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(cwd);
-		mkdirSync(spillDir);
+		mkdirSync(spillDir, { mode: 0o700 });
 		writeFileSync(join(agentDir, "config.yml"), [
 			"spotlight: { experiment: { enabled: false } }",
 			"telemetry: { otlpExportEnabled: false }",

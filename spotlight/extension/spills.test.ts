@@ -9,7 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
-import { SpillStore } from "./spills.ts";
+import { SpillStore } from "./spills";
 
 function fixture(t: TestContext) {
 	const base = mkdtempSync(join(realpathSync.native(process.platform === "win32" ? homedir() : tmpdir()), "spotlight-spill-test-"));

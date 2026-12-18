@@ -1,6 +1,6 @@
 # Spotlight review
 
-A review of how OMP's **Spotlight** works, and a plan for our own implementation that runs natively inside OMP.
+This directory contains an offline OMP tool-result shaper, research on upstream Spotlight and separate model experiments.
 
 - `01-review.md` — what Spotlight is, its architecture, wire protocol, shaping pipeline, and the knobs.
 - `02-implementation-plan.md` — how we build our own version, natively in OMP: a four-step MVP (size gate, line
@@ -8,11 +8,40 @@ cap, seen-collapse, lexical window) plus a spill file and read-back footer, with
 - `03-own-model.md` — how we make our own Spotlight *model*: the contract to satisfy, three routes from
 "any chat model behind our own route" to a distilled local scorer, and the order of work.
 
-## Local work
+## Run the local shaper
+
+From the repository root, with upstream Spotlight disabled, opt in for one session:
+
+```sh
+SPOTLIGHT_EXT=1 omp --no-extensions -e ./spotlight/extension/spotlight-ext.ts
+```
+
+In PowerShell:
+
+```powershell
+$env:SPOTLIGHT_EXT = '1'
+try { omp --no-extensions -e ./spotlight/extension/spotlight-ext.ts }
+finally { Remove-Item Env:SPOTLIGHT_EXT -ErrorAction SilentlyContinue }
+```
+
+Loading the extension alone does nothing. It needs neither a Stencil credential nor the training recorder. It defaults to `grep` only. Native `read` must be active and allowed to access the spill directory. Do not enable this in sessions whose access policy forbids reading there. A visible upstream Spotlight trace or enabled `PI_SPOTLIGHT_EXPERIMENT` disables shaping; OMP does not expose all effective settings to extensions.
+
+Optional `SPOTLIGHT_EXT_CONFIG` is a JSON object, **not** an OMP settings namespace. For example, to include whole-file reads and shell output:
+
+```json
+{"tools":["grep","read","bash"],"budget":{"search":2600,"other":3900,"program":7800},"lineCap":400,"minSavingChars":200}
+```
+
+The character budget includes markers and the footer. Errors, mixed blocks, pre-cut output, raw/ranged reads, instruction files and spill reads pass through. If the complete result cannot be saved, or the cut would save too little, the original result stays visible. `… [A-B]` and `↺ :A-B` identify omitted and previously displayed **output rows**, not source lines. Use `read` on the absolute `[cut: <path>]` as `<path>:A-B:raw` to recover them. This recovers only what OMP delivered to the hook.
+
+**Spills contain verbatim tool output, potentially including secrets.** Default storage is `~/.omp/spotlight-spills` outside the checkout. Use only a private directory. On Windows choose a location under your user profile and check its inherited ACL. Settings `spillDir` (absolute), `maxBytes` (default 64 MiB) and `maxAgeMs` (default seven days) control storage. Spills survive shutdown for resumption; expiration is opportunistic, not a secure deletion deadline. When a reference is unavailable, rerun the tool more narrowly. Do not share spills.
+
+`stencil.spotlight` session entries contain decision and size metadata, retained/omitted spans for cuts, elapsed time and opaque identifiers, not output text. `recoveryOf` identifies a spill read (check its outcome); `rerunOf` is a heuristic for repeated arguments, not proof a cut caused the repeat.
+
+## Separate training work
 
 - `extension/spotlight-train.ts` — optional local training-data recorder, **not** the shaper. To opt in for an approved workspace, set `SPOTLIGHT_TRAIN=1` for the process and run `omp -e ./spotlight/extension/spotlight-train.ts`.
 - `model/RESULTS.md` — synthetic ranking experiments and evaluation limits. These do not establish task-level savings.
-- The offline lexical shaper and recovery flow are planned in `02-implementation-plan.md`; no model or cloud service is required by that design.
 
 ### Recorder controls
 

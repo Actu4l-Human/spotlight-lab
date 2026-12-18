@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
-import { AssistantMessageEventStream, type AssistantMessage, type ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEventStream, ToolCall } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 function within(dir: string, file: string): boolean {
@@ -60,11 +60,15 @@ export default function (pi: ExtensionAPI) {
 				stopReason: call ? "toolUse" : "stop",
 				timestamp: Date.now(),
 			};
-			const stream = new AssistantMessageEventStream();
-			stream.push({ type: "start", partial: message });
-			if (call) stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message });
-			stream.push({ type: "done", reason: message.stopReason, message });
-			return stream;
+			// The standalone OMP binary does not necessarily expose its SDK as an importable package.
+			return {
+				async *[Symbol.asyncIterator]() {
+					yield { type: "start", partial: message };
+					if (call) yield { type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message };
+					yield { type: "done", reason: message.stopReason, message };
+				},
+				async result() { return message; },
+			} as AssistantMessageEventStream;
 		},
 	});
 }

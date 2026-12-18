@@ -67,7 +67,9 @@ function mapRows(text: string, tool: string, lineCap: number, singleFile: boolea
 				dir = rows.length + 1;
 				file = 0;
 				kind = "directory";
-			} else if (/^## \S/.test(line)) {
+			} else if (/^#{1,2} \S/.test(line)) {
+				// Native grep uses a single # for files at the search root.
+				if (line.startsWith("# ")) dir = 0;
 				file = rows.length + 1;
 				kind = "file";
 			} else if (/^(?:\.\.\.|--)\s*$/.test(left)) {

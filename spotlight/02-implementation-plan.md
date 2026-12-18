@@ -6,7 +6,7 @@ The goal is to reduce total model context without losing evidence or increasing 
 
 - `extension/spotlight-train.ts` is an optional observer. It does not shape results, label examples, or send them for training. Its observations are the text at its handler, not necessarily the final text the model sees. Do not enable collection just to run the shaper.
 - `model/` contains synthetic-data experiments, not a production scorer. See `model/RESULTS.md` before interpreting historical numbers. No checkpoint is required for the MVP.
-- **Next deliverable:** a separate `extension/spotlight-ext.ts` factory with deterministic shaping, recovery and a metadata-only journal. This file and the runtime acceptance checks below are planned, not shipped. Implement one vertical slice with `grep` before enabling other tools.
+- `extension/spotlight-ext.ts` is the opt-in factory. `window.ts` selects and maps lines, and `spills.ts` owns storage. `grep` is the default; whole-file `read` and `bash` are separately opt-in. See [activation and recovery](README.md#run-the-local-shaper). The acceptance gates below define what to test; a passing fixture is not evidence of savings on real tasks.
 
 ## 1. Extension boundary
 
@@ -28,16 +28,20 @@ OMP 19.8.2's [loader](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/
 
 Keep spills across shutdown for resumed sessions. Enforce bounded retention by age and bytes, prune only owned expired files, protect active sessions and report expired recovery references honestly. Never promise indefinite recovery. If a new spill would exceed quota and nothing can be safely pruned, bypass the cut.
 
-## 3. Proposed settings (not an installed OMP schema)
+## 3. Extension settings
 
-```yaml
-stencilSpotlight:
-  enabled: false
-  tools: [grep]
-  budget: { search: 2600, other: 3900, program: 7800 }
-  lineCap: 400
-  minSavingChars: 200
-  spillDir: ""  # private per-user default
+`SPOTLIGHT_EXT=1` is required. `SPOTLIGHT_EXT_CONFIG` optionally contains the following JSON object. These are extension-local values, not entries in OMP's YAML schema.
+
+```json
+{
+  "tools": ["grep"],
+  "budget": {"search": 2600, "other": 3900, "program": 7800},
+  "lineCap": 400,
+  "minSavingChars": 200,
+  "spillDir": "",
+  "maxBytes": 67108864,
+  "maxAgeMs": 604800000
+}
 ```
 
 Budgets are rendered character ceilings for applied cuts, not token estimates. Expand the allowlist only after tool-specific fixtures pass. No ranker URL, experiment coins or model settings in v1.
