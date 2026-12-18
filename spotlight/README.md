@@ -24,7 +24,9 @@ try { omp --no-extensions -e ./spotlight/extension/spotlight-ext.ts }
 finally { Remove-Item Env:SPOTLIGHT_EXT -ErrorAction SilentlyContinue }
 ```
 
-Loading the extension alone does nothing. It needs neither a Stencil credential nor the training recorder. It defaults to `grep` only. Native `read` must be active and allowed to access the spill directory. Do not enable this in sessions whose access policy forbids reading there. A visible upstream Spotlight trace or enabled `PI_SPOTLIGHT_EXPERIMENT` disables shaping; OMP does not expose all effective settings to extensions.
+Loading the extension alone does nothing. It needs neither a Stencil credential nor the training recorder. It defaults to `grep` only. A visible upstream Spotlight trace or enabled `PI_SPOTLIGHT_EXPERIMENT` disables shaping; OMP does not expose all effective settings to extensions.
+
+**Recovery check:** At session start the shaper asks the agent to use native `read` on a small, non-sensitive marker in the session's spill directory. This adds one tool call under the normal approval policy. Until that call returns the exact marker, tool results pass through unchanged. If the check is blocked, do not override policy. A successful read establishes access at that time, not a permanent grant for every file. A subsequent failed or partial recovery disables further cuts. Restart the session after resolving access problems.
 
 Optional `SPOTLIGHT_EXT_CONFIG` is a JSON object, **not** an OMP settings namespace. For example, to include whole-file reads and shell output:
 
@@ -32,7 +34,9 @@ Optional `SPOTLIGHT_EXT_CONFIG` is a JSON object, **not** an OMP settings namesp
 {"tools":["grep","read","bash"],"budget":{"search":2600,"other":3900,"program":7800},"lineCap":400,"minSavingChars":200}
 ```
 
-The character budget includes markers and the footer. Errors, mixed blocks, pre-cut output, raw/ranged reads, instruction files and spill reads pass through. If the complete result cannot be saved, or the cut would save too little, the original result stays visible. `… [A-B]` and `↺ :A-B` identify omitted and previously displayed **output rows**, not source lines. Use `read` on the absolute `[cut: <path>]` as `<path>:A-B:raw` to recover them. This recovers only what OMP delivered to the hook.
+The character budget includes markers and the footer. Errors, failed or incomplete shell runs, mixed blocks, pre-cut output, raw/ranged reads, instruction files and spill reads pass through. So do results containing a line larger than 4,096 UTF-8 bytes including its terminator: a line selector cannot split a single oversized row. If your host enforces a lower raw-read limit, leave shaping disabled. If the complete result cannot be saved, or the cut would save too little, the original result stays visible.
+
+`… [A-B]` and `↺ :A-B` identify omitted and previously displayed **output rows**, not source lines. Use `read` on the absolute `[cut: <path>]` as `<path>:A-B:raw` to recover them. Use smaller ranges for large gaps. This recovers only what OMP delivered to the hook. Repeated-line collapse requires identical output and source identity; it is disabled for file reads because OMP can supersede an earlier read.
 
 **Spills contain verbatim tool output, potentially including secrets.** Default storage is `~/.omp/spotlight-spills` outside the checkout. Use only a private directory. On Windows choose a location under your user profile and check its inherited ACL. Settings `spillDir` (absolute), `maxBytes` (default 64 MiB) and `maxAgeMs` (default seven days) control storage. Spills survive shutdown for resumption; expiration is opportunistic, not a secure deletion deadline. When a reference is unavailable, rerun the tool more narrowly. Do not share spills.
 

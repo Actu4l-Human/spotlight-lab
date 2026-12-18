@@ -7,7 +7,7 @@ import spotlight from "./spotlight-ext";
 
 const search = Array.from({ length: 48 }, (_, i) => `*${900 + i}| ${i === 22 ? "exceptional" : i === 32 ? "unusual" : "ordinary"} ${"sample code ".repeat(12)}`).join("\n");
 const tools = ["grep", "read", "bash"];
-function fixture(config: Record<string, unknown> = {}, enabled = true) {
+function fixture(config: Record<string, unknown> = {}, enabled = true, verify = true) {
 	const root = mkdtempSync(join(tmpdir(), "spotlight-case-"));
 	const cwd = join(root, "repo");
 	const spillDir = join(root, "spills");
@@ -37,7 +37,15 @@ function fixture(config: Record<string, unknown> = {}, enabled = true) {
 	function emit(type: string, fields: Record<string, unknown> = {}) {
 		return handlers.get(type)?.({ type, ...fields }, ctx);
 	}
+	function check(allow: boolean) {
+		const prompt = emit("before_agent_start", { systemPrompt: [] });
+		assert.ok(prompt && "systemPrompt" in prompt);
+		const path = /Spotlight recovery check: read (.+):1-1:raw/.exec(prompt.systemPrompt.join("\n"))?.[1];
+		assert.ok(path);
+		result("probe", allow ? readFileSync(path, "utf8") : "denied", { toolName: "read", input: { path: `${path}:1-1:raw` }, details: { resolvedPath: path }, isError: !allow });
+	}
 	load();
+	if (enabled && verify) { check(true); entries.length = 0; }
 	function start(toolCallId: string, intent: string, toolName = "grep") { emit("tool_execution_start", { toolCallId, toolName, intent }); }
 	function result(toolCallId: string, text = search, fields: Record<string, unknown> = {}) {
 		const response = emit("tool_result", { toolCallId, toolName: "grep", input: { path: "source.ts", pattern: "ordinary" },
@@ -46,9 +54,9 @@ function fixture(config: Record<string, unknown> = {}, enabled = true) {
 		assert.deepEqual(Object.keys(response), ["content"]);
 		return response.content[0].text;
 	}
-	return { start, result, emit, cwd, spillDir, entries, ctx, disableJournal() { failJournal = true; },
-		switchSession() { session = "other"; emit("session_switch"); },
-		reload() { emit("session_shutdown"); load(); emit("session_start"); },
+	return { start, result, emit, check, cwd, spillDir, entries, ctx, disableJournal() { failJournal = true; },
+		switchSession() { session = "other"; emit("session_switch"); check(true); },
+		reload() { emit("session_shutdown"); load(); emit("session_start"); check(true); },
 		close() { emit("session_shutdown"); rmSync(root, { recursive: true, force: true }); } };
 }
 
@@ -59,7 +67,32 @@ function spill(output: string | undefined): string {
 	return path;
 }
 
-test("disabled or unsafe results stay verbatim and create no spill directory", () => {
+test("unverified or denied native recovery leaves results intact", () => {
+	const f = fixture({}, true, false);
+	try {
+		assert.equal(f.result("early"), undefined);
+		assert.equal(existsSync(f.spillDir), false);
+		f.check(false);
+		assert.equal(f.result("denied"), undefined);
+		assert.equal(f.entries.at(-1)?.reason, "recovery-unverified");
+	} finally { f.close(); }
+});
+
+test("failed, partial and oversized UTF-8 program output stays verbatim", () => {
+	const f = fixture({ tools });
+	try {
+		const shell = (text: string, details: Record<string, unknown>) => f.result("sh", text, { toolName: "bash", input: { command: "test" }, details });
+		for (const details of [{exitCode: 1}, {timedOut: true}, {outputIncomplete: true}, {meta: {minimized: {artifactId: "1"}}}, {meta: {truncation: {artifactId: "2"}}}]) {
+			assert.equal(shell(search.repeat(2), details), undefined);
+		}
+		assert.equal(shell("界".repeat(1366), {}), undefined);
+		assert.equal(f.entries.at(-1)?.reason, "oversized-line");
+		const safe = "A".repeat(4095) + "\n";
+		assert.equal(readFileSync(spill(shell(safe, {})), "utf8"), safe);
+	} finally { f.close(); }
+});
+
+test("disabled or unsafe results stay verbatim and create no result spills", () => {
 	const disabled = fixture({}, false);
 	try { assert.equal(disabled.result("d"), undefined); assert.equal(disabled.entries.length, 0); } finally { disabled.close(); }
 	const f = fixture({ tools });
@@ -74,7 +107,7 @@ test("disabled or unsafe results stay verbatim and create no spill directory", (
 		for (const notice of ["[cut: local://1.log]", "[123 more lines in file. Use :88- to continue]", "… [lines 2-99]", "Showing files 1-5 of 8. Use skip=5 for the next page."]) {
 			assert.equal(f.result("notice", `${search}\n${notice}`), undefined);
 		}
-		assert.equal(existsSync(f.spillDir), false);
+		assert.ok(f.entries.every(row => !row.spillId));
 	} finally { f.close(); }
 });
 
@@ -106,6 +139,8 @@ test("grep preserves interleaved intents, exact recovery, original source rows a
 		rmSync(path);
 		f.result("missing", "not found", { toolName: "read", input: { path }, isError: true });
 		assert.equal(f.entries.at(-1)?.reason, "recovery-unavailable");
+		assert.equal(f.result("after-failure"), undefined);
+		assert.equal(f.entries.at(-1)?.reason, "recovery-unverified");
 	} finally { f.close(); }
 });
 

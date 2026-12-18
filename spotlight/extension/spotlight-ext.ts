@@ -19,6 +19,17 @@ const GUIDE = "Local Spotlight: … [A-B] omits lines, ↺ :A-B marks previously
 const KNOWN = ["grep", "read", "bash"];
 const RESET = ["session_start", "session_switch", "session_clear", "session_branch", "session_tree", "session_compact", "auto_compaction_end"];
 const MAX_INPUT = 256 * 1024;
+// A single spill line cannot be subdivided by OMP line selectors. Count UTF-8 including EOL.
+const MAX_RAW_LINE_BYTES = 4096;
+function oversizedLine(text: string): boolean {
+	for (let start = 0; start < text.length;) {
+		const lf = text.indexOf("\n", start);
+		const end = lf < 0 ? text.length : lf + 1;
+		if ((end - start) * 3 > MAX_RAW_LINE_BYTES && Buffer.byteLength(text.slice(start, end)) > MAX_RAW_LINE_BYTES) return true;
+		start = end;
+	}
+	return false;
+}
 const NOTICE = /\[cut:|local:\/\/|(?:^|\n)\s*(?:↺ :\d|… \[(?:lines )?\d|\[?(?:showing (?:lines|files) \d|\d+ more lines in |more than \d+ matches|output truncated|truncated by ))/i;
 const INSTRUCTION = /(?:^|[\\/])(?:(?:agents\.md|claude\.md|gemini\.md|skill\.md|\.cursorrules|copilot-instructions\.md)$|\.(?:omp|claude)[\\/])/i;
 const SPILL_NAME = /^([a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})\.txt$/i;
@@ -106,29 +117,46 @@ export default function spotlight(pi: ExtensionAPI): void {
 	const store = new SpillStore(options.storage);
 	let active: SessionState | undefined;
 	let conflict = false;
+	// The public extension API cannot ask the host whether read is permitted on a path.
+	// Prove access through the ordinary agent/approval path, never via a filesystem read.
+	let probe: { path: string; id: string; status: "pending" | "verified" | "failed" } | undefined;
 
 	function handle(event: Fields, ctx: Context): Response | undefined {
 		if (ctx.agent.kind !== "main") return;
 		const type = event.type;
 		if (type === "session_shutdown") {
 			active = undefined;
+			probe = undefined;
 			store.close();
 			return;
 		}
 		const session = ctx.sessionManager.getSessionId();
 		if (!session) return;
 		if (!active || session !== active.session || RESET.includes(String(type))) {
-			if (active && active.session !== session) store.close();
+			if (active && active.session !== session) { probe = undefined; store.close(); }
 			active = { session, branch: digest(session, ctx.sessionManager.getLeafId()), generation: 0,
 				pending: new Map(), seen: new Map(), cuts: new Map() };
 			store.resume(session, ctx.cwd);
 		}
 		const state = active;
 		if (type === "before_agent_start" && Array.isArray(event.systemPrompt)) {
-			if (!conflict && !event.systemPrompt.includes(GUIDE)) return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			if (conflict || !pi.getActiveTools().includes("read")) return;
+			if (!probe) {
+				const check = store.reserve(session, ctx.cwd);
+				check.publish(check.id);
+				probe = { path: check.path, id: check.id, status: "pending" };
+			}
+			const prompt = [...event.systemPrompt];
+			if (!prompt.includes(GUIDE)) prompt.push(GUIDE);
+			if (probe.status === "pending") prompt.push(`Before other tools, use native read once to verify access to this non-sensitive marker. If denied, do not retry or bypass policy; continue unshaped.\nSpotlight recovery check: read ${probe.path}:1-1:raw`);
+			return { systemPrompt: prompt };
+		}
+		if (type === "turn_end" || type === "agent_end") {
+			// A policy block can end the run without delivering a tool_result for the check.
+			if (type === "agent_end" && probe?.status === "pending") probe.status = "failed";
+			state.pending.clear();
 			return;
 		}
-		if (type === "turn_end" || type === "agent_end") { state.pending.clear(); return; }
 		const id = event.toolCallId;
 		if (typeof id !== "string" || !id) return;
 		const tool = event.toolName;
@@ -161,7 +189,12 @@ export default function spotlight(pi: ExtensionAPI): void {
 		};
 		try {
 			const target = tool === "read" ? readTarget(input, details, ctx.cwd) : undefined;
+			if (probe && tool === "read" && input.path === `${probe.path}:1-1:raw` && event.parentToolCallId === undefined) {
+				probe.status = event.isError === false && text === probe.id && !partial(details, text) ? "verified" : "failed";
+				return log(`probe-${probe.status}`);
+			}
 			if (target && store.isSpill(target.resolved, ctx.cwd)) {
+				if (probe && (event.isError || partial(details, text))) probe.status = "failed";
 				let path = target.resolved;
 				try { path = realpathSync(path); } catch { /* May have expired. */ }
 				return log(event.isError ? "recovery-unavailable" : "recovery", {
@@ -177,8 +210,12 @@ export default function spotlight(pi: ExtensionAPI): void {
 			if (partial(details, text)) return log("partial");
 			if (tool === "read" && (!target || !completeRead(target, ctx.cwd, input, details))) return log("excluded-read");
 			if (tool === "grep" && (typeof input.pattern !== "string" || input.skip || String(input.path).includes("://"))) return log("excluded-search");
-			if (tool === "bash" && (typeof input.command !== "string" || details.isBackground || details.cancelled)) return log("excluded-program");
+			if (tool === "bash" && (typeof input.command !== "string" || details.isBackground || details.cancelled ||
+				details.exitCode || details.timedOut || details.outputIncomplete || details.async || details.service ||
+				(Array.isArray(details.backgroundJobs) && details.backgroundJobs.length))) return log("excluded-program");
 			if (!pi.getActiveTools().includes("read")) return log("no-read");
+			if (probe?.status !== "verified") return log("recovery-unverified");
+			if (oversizedLine(text)) return log("oversized-line");
 
 			const request = digest(session, ctx.cwd, tool, Object.keys(input).filter(key => key !== "i").sort().map(key => [key, input[key]]));
 			const rerunOf = state.cuts.get(request);

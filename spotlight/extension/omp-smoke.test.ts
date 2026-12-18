@@ -178,7 +178,7 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 			env: fixtureEnv,
 		});
 		if (execution.error && "code" in execution.error && execution.error.code === "ENOENT") return undefined;
-		assert.ok(!execution.error, `OMP smoke process failed to run (${execution.error?.code ?? execution.error?.name})`);
+		if (execution.error) throw execution.error;
 		const stderr = execution.stderr.replaceAll("\\", "/")
 			.replaceAll(root.replaceAll("\\", "/"), "<smoke>")
 			.replaceAll(provider.replaceAll("\\", "/"), "<offline provider>")

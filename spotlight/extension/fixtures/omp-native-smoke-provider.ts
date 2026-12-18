@@ -1,7 +1,19 @@
 import { appendFileSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, relative, sep } from "node:path";
-import type { AssistantMessage, AssistantMessageEventStream, ToolCall } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+// The standalone OMP binary provides the runtime, not importable SDK packages.
+type ToolCall = { type: "toolCall"; id: string; name: string; arguments: Record<string, string> };
+type ToolEvent = {
+	role: string; toolName: string; toolCallId: string; isError: boolean;
+	input: Record<string, unknown>; content: { type: string; text?: string }[];
+};
+interface ExtensionAPI {
+	on(type: "tool_call" | "tool_result", handler: (event: ToolEvent) => void): void;
+	registerProvider(name: string, config: {
+		api: string; baseUrl: string; apiKey: string; models: object[];
+		streamSimple(model: { api: string; provider: string; id: string }, context: { messages: ToolEvent[]; systemPrompt?: string[] }): AsyncIterable<unknown>;
+	}): void;
+}
 
 function within(dir: string, file: string): boolean {
 	const rest = relative(dir, file);
@@ -103,7 +115,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			call ??= plan.find(step => !results.some(reply => reply.toolCallId === step.id));
-			const message: AssistantMessage = {
+			const message = {
 				role: "assistant",
 				content: call ? [call] : [{ type: "text", text: "Offline smoke turn complete." }],
 				api: model.api,
@@ -124,7 +136,7 @@ export default function (pi: ExtensionAPI) {
 					yield { type: "done", reason: message.stopReason, message };
 				},
 				async result() { return message; },
-			} as AssistantMessageEventStream;
+			};
 		},
 	});
 }
