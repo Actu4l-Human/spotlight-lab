@@ -84,7 +84,16 @@ function mapRows(text: string, tool: string, lineCap: number, singleFile: boolea
 				prefixLength = line.length - left.length + prefix[0].length;
 				matchFormat = format;
 			}
-		} else if (tool === "bash" && (DIAGNOSTIC.test(left) || LOCATED_DIAGNOSTIC.test(left))) {
+		} else if (tool !== "read" && /^# .+[\\/]\s*$/.test(line)) {
+			dir = rows.length + 1;
+			file = 0;
+			kind = "directory";
+		} else if (tool !== "read" && /^(?:#{1,2} |diff --git |@@ )/.test(line)) {
+			if (!line.startsWith("@@ ") && !line.startsWith("## ")) dir = 0;
+			if (line.startsWith("diff --git ")) dir = rows.length + 1;
+			file = rows.length + 1;
+			kind = "file";
+		} else if (tool !== "read" && (DIAGNOSTIC.test(left) || LOCATED_DIAGNOSTIC.test(left))) {
 			kind = "diagnostic";
 		} else if (tool === "read") {
 			const numbered = NUMBERED.exec(left);
@@ -229,7 +238,7 @@ function render(rows: Row[], eol: string, footer: string): WindowResult {
 export function selectWindow(text: string, options: WindowOptions): WindowResult | undefined {
 	const { budget, lineCap, minSavingChars, intent, footer, tool, seen, lexical, singleFile } = options;
 	const limit = Math.min(budget, text.length - Math.max(1, minSavingChars));
-	if (limit <= footer.length || text.length > MAX_CHARS || (tool !== "grep" && tool !== "read" && tool !== "bash")) return;
+	if (limit <= footer.length || text.length > MAX_CHARS) return;
 	const mapped = mapRows(text, tool, lineCap, singleFile);
 	if (!mapped) return;
 	const { rows, eol } = mapped;

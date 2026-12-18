@@ -52,7 +52,7 @@ function fixture(config: Record<string, unknown> = {}, enabled = true, verify = 
 			isError: false, content: [{ type: "text", text }], details: { files: ["source.ts"], truncated: false }, ...fields });
 		if (!response || !("content" in response)) return;
 		assert.deepEqual(Object.keys(response), ["content"]);
-		return response.content[0].text;
+		return response.content[0].text as string;
 	}
 	return { start, result, emit, check, cwd, spillDir, entries, ctx, disableJournal() { failJournal = true; },
 		switchSession() { session = "other"; emit("session_switch"); check(true); },
@@ -99,7 +99,7 @@ test("disabled or unsafe results stay verbatim and create no result spills", () 
 	try {
 		assert.equal(f.result("small", "short"), undefined);
 		for (const fields of [
-			{ isError: true }, { content: [] }, { content: [{ type: "text", text: search }, { type: "image" }] },
+			{ isError: true }, { content: [] }, { content: [{ type: "image" }] },
 			{ toolName: "task" }, { parentToolCallId: "internal" }, { details: { truncated: true } },
 			{ details: { truncation: { truncated: true } } }, { details: { artifactId: 1 } },
 			...['local://1.log', 'skill://name', 'file.ts:raw', 'file.ts:1-20', 'AGENTS.md'].map(path => ({ toolName: "read", input: { path } })),
@@ -215,6 +215,38 @@ test("source re-reads are independent of OMP's superseded read history", () => {
 			const output = f.result(id, search, { toolName: "read", input: { path }, details: { resolvedPath: path } })!;
 			assert.match(output, /exceptional/); assert.doesNotMatch(output, /↺/);
 		}
+	} finally { f.close(); }
+});
+
+test("wildcard supports search, program, report and arbitrary extension results", () => {
+	const f = fixture({ tools: ["*"] });
+	try {
+		for (const toolName of ["eval", "find", "glob", "task", "wait", "edit", "write", "ast_edit", "lsp", "web_search", "mcp__docs__query", "constructor"]) {
+			const searchTool = ["find", "glob"].includes(toolName);
+			const report = ["task", "wait", "edit", "write", "ast_edit"].includes(toolName);
+			const text = `${"ordinary entry with context\n".repeat(300)}# src/\n## index.ts\nexceptional middle\n${"other entry with context\n".repeat(300)}`;
+			f.start(toolName, "exceptional", toolName);
+			const output = f.result(toolName, text, { toolName, input: {}, details: {} })!;
+			assert.ok(output && output.length <= (searchTool ? 2600 : report ? 12000 : toolName === "eval" ? 7800 : 3900), toolName);
+			assert.match(output, /# src\/\n## index.ts\nexceptional middle/);
+			assert.equal(readFileSync(spill(output), "utf8"), text);
+		}
+	} finally { f.close(); }
+});
+
+test("mixed eval results retain media and recover joined text in original order", () => {
+	const f = fixture({ tools: ["eval"], budget: { program: 2600 } });
+	try {
+		const image = { type: "image", data: "fixture" };
+		const audio = { type: "audio", data: "sample" };
+		const content = [image, { type: "text", text: search }, audio, { type: "text", text: "tail" }];
+		const reply = f.emit("tool_result", { toolName: "eval", toolCallId: "multi", input: {}, content, isError: false });
+		assert.ok(reply && "content" in reply);
+		assert.deepEqual(reply.content.map(part => part.type), ["image", "text", "audio"]);
+		assert.equal(reply.content[0], image); assert.equal(reply.content[2], audio);
+		assert.equal(readFileSync(spill(reply.content[1].text as string), "utf8"), `${search}\ntail`);
+		assert.equal(f.result("unlisted", search, { toolName: "task" }), undefined);
+		assert.equal(f.result("nested", search, { toolName: "eval", parentToolCallId: "x" }), undefined);
 	} finally { f.close(); }
 });
 

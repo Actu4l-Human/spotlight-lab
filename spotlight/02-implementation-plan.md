@@ -6,11 +6,11 @@ The goal is to reduce total model context without losing evidence or increasing 
 
 - `extension/spotlight-train.ts` is an optional observer. It does not shape results, label examples, or send them for training. Its observations are the text at its handler, not necessarily the final text the model sees. Do not enable collection just to run the shaper.
 - `model/` contains synthetic-data experiments, not a production scorer. See `model/RESULTS.md` before interpreting historical numbers. No checkpoint is required for the MVP.
-- `extension/spotlight-ext.ts` is the opt-in factory. `window.ts` selects and maps lines, and `spills.ts` owns storage. `grep` is the default; whole-file `read` and `bash` are separately opt-in. See [activation and recovery](README.md#run-the-local-shaper). The acceptance gates below define what to test; a passing fixture is not evidence of savings on real tasks.
+- `extension/spotlight-ext.ts` is the opt-in factory. `window.ts` selects and maps lines, and `spills.ts` owns storage. `grep` is the default; other tools can be named explicitly or enabled together with `"*"`. See [activation and recovery](README.md#run-the-local-shaper).
 
 ## 1. Extension boundary
 
-Use a default-exported factory and the public `tool_result` hook. Return only changed content; preserve `details`, `isError`, block ordering and all non-text data. Initially bypass mixed results entirely. Do not shadow `read` or depend on internal OMP modules. At integration time verify the actual events, handler order and session hooks on the installed OMP version; a local TypeScript interface cannot verify loading.
+Use a default-exported factory and the public `tool_result` hook. As in [upstream generic shaping](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/coding-agent/src/spotlight/index.ts), join text blocks with newlines, place a cut at the first text position, and preserve non-text data and relative media order. Return only changed content; preserve `details` and `isError`. Do not shadow `read` or depend on internal OMP modules.
 
 OMP may already have outlined or paged `read`, minimised shell output or spilled an artifact. We can recover only the **received text**, never the unseen original file. Check truncation metadata, pagination notices and existing cut/spill markers; character count alone cannot identify a partial result. Pass ambiguous or already-shaped results through unchanged. Run with upstream Spotlight disabled; bypass on a detected conflict. Do not assume an extension can change upstream settings.
 
@@ -20,7 +20,7 @@ OMP 19.8.2's [loader](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/
 
 Access is verified through a native raw read of a generated, non-sensitive session marker before the first cut. No model cooperation or a denied check means no shaping. Do not infer approval from filesystem access alone. The result gate also rejects lines over 4,096 UTF-8 bytes including EOL and failed, background or incomplete shell output. Keep seen-collapse conservative for exact matching results and never collapse repeated file reads that the host can supersede.
 
-1. **Gate.** Off by default. Start with an explicit tool allowlist. Bypass errors, empty/non-text or mixed content, raw and bounded reads, instruction files, internal URLs, `local://` artifacts, and every read of our own spill directory (including aliases and range selectors). Preserve existing notices. Skip small results. Fail open on uncertain eligibility.
+1. **Gate.** Off by default. Start with an explicit tool allowlist. Bypass errors, empty or media-only content, raw and bounded reads, instruction files, internal URLs, `local://` artifacts, and every read of our own spill directory (including aliases and range selectors). Preserve existing notices. Skip small results. Fail open on uncertain eligibility.
 2. **Map coordinates before editing.** Keep the received text verbatim. Each displayed line maps to one or more 1-based lines in that text. Keep file headings and original `path:line` prefixes distinct from spill coordinates. For example, spill line 8 can describe source line 900. Never tell the agent to read source line 8 in that case.
 3. **Cap and collapse.** For lines over 400 characters retain 280 plus a visible truncation marker. Collapse runs of previously shown lines to `↺ :A-B`, never the last command line. Key seen state by session, branch, source identity, coordinates and content; skip collapse without reliable identity. Remember only text actually returned, not omitted lines or clipped suffixes. Bound memory and invalidate on edits, compaction, branch changes, session switches and restoration. Concurrent calls must not mark each other's pending cuts as seen.
 4. **Select a window.** Reserve head, tail, relevant file headings and diagnostics. Rank remaining lines by intent-word overlap weighted by inverse line frequency, with stable line-index ties. Include neighbours and look past bracket-only lines for the signature. Emit in original order with `… [A-B]` for gaps. A scorer only selects survivors; it never decides whether recovery is available.
@@ -37,7 +37,8 @@ Keep spills across shutdown for resumed sessions. Enforce bounded retention by a
 ```json
 {
   "tools": ["grep"],
-  "budget": {"search": 2600, "other": 3900, "program": 7800},
+  "budget": {"search": 2600, "other": 3900, "program": 7800, "report": 12000},
+  "lexical": true,
   "lineCap": 400,
   "minSavingChars": 200,
   "spillDir": "",
@@ -52,7 +53,7 @@ Budgets are rendered character ceilings for applied cuts, not token estimates. E
 
 | Scenario | Required evidence |
 | --- | --- |
-| Load and disable | A real OMP session loads the default factory; disabled, small, error, raw, mixed, pre-cut and excluded results are unchanged. |
+| Load and disable | A real OMP session loads the default factory; disabled, small, error, raw, media-only, pre-cut and excluded results are unchanged. |
 | Large search | A known middle match retains its filename and context, output fits the budget including footer, and each omitted range reads back exactly from the spill. |
 | Lossy edge cases | Cap-only and repeated-line cuts are recoverable; unrelated identical lines remain visible; the final command line survives. |
 | Recovery | Read a spill normally and by raw range without a nested spill. Resume a session and recover before expiry. |

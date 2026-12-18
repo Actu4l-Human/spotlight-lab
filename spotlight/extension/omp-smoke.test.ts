@@ -156,7 +156,7 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 	};
 	const common = [
 		"--mode", "json", "--no-session", "--offline", "--no-prewalk", "--no-title", "--no-lsp",
-		"--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--tools", "grep,read,bash",
+		"--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--tools", "grep,glob,read,bash",
 		"--approval-mode", "always-ask", "--model", "spotlight-smoke/scripted", "--extension", provider,
 	];
 	function run(mode: "baseline" | "shaped" | "restricted") {
@@ -167,7 +167,7 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 		const fixtureEnv: NodeJS.ProcessEnv = { ...env, SPOTLIGHT_SMOKE_SPILL_DIR: spillDir };
 		if (withShaper) {
 			fixtureEnv.SPOTLIGHT_EXT = "1";
-			fixtureEnv.SPOTLIGHT_EXT_CONFIG = JSON.stringify({ spillDir, tools: ["grep", "read", "bash"], budget: { other: 1000, program: 3200 } });
+			fixtureEnv.SPOTLIGHT_EXT_CONFIG = JSON.stringify({ spillDir, tools: ["*"], budget: { other: 1000, program: 3200 } });
 		}
 		if (mode === "restricted") fixtureEnv.SPOTLIGHT_SMOKE_RESTRICT_RECOVERY = "1";
 		if (mode === "shaped") fixtureEnv.SPOTLIGHT_SMOKE_NATIVE_BASH_OUTPUT = capture;
@@ -224,6 +224,9 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 	const grep = result(shaped.events, "smoke_grep", "grep").text;
 	assert.ok(grep.includes(rare) && grep.includes("02-records.txt"), "Spotlight dropped the rare match or its filename");
 	assertRecovery(shaped.events, shaped.spillDir, "smoke_grep", original, grep);
+	const glob = result(shaped.events, "smoke_glob", "glob").text;
+	assert.match(glob, /item019-/);
+	assertRecovery(shaped.events, shaped.spillDir, "smoke_glob", result(baseline.events, "smoke_glob", "glob").text, glob);
 	const shapedRead = result(shaped.events, "smoke_source", "read").text;
 	assert.ok(shapedRead.includes(rare), "Spotlight dropped the requested source declaration");
 	assertRecovery(shaped.events, shaped.spillDir, "smoke_source", whole, shapedRead);

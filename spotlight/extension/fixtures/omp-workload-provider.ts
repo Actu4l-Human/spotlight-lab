@@ -6,7 +6,7 @@ export const corpus = [
 	"extension/spills.ts", "extension/spotlight-train.ts", "extension/window.ts",
 ];
 export const tools = ["read", "grep", "glob"] as const;
-export const prompt = "Find documented probe behavior and local scorer guidance, then identify the implementation files.";
+export const prompt = "Find documented probe behavior and local scorer guidance, identify the implementation files, then check spill safety and how window selection preserves neighbouring signatures.";
 
 export const workload = [
 	{
@@ -26,6 +26,20 @@ export const workload = [
 			pattern: "**/*.ts", path: "extension", i: "Find files implementing spill storage and window selection",
 		},
 		evidence: ["spills.ts", "window.ts"],
+	},
+	{
+		id: "workload_storage", name: "grep", args: {
+			path: "extension/spills.ts", pattern: "throw|marker\\(|unlinkSync|linkSync|lease\\(|privateMode\\(",
+			i: "Identify how unsafe Spotlight ancestors are rejected and publication prevents overwriting",
+		},
+		evidence: ["Unsafe Spotlight spill ancestor", "linkSync(temp, path)"],
+	},
+	{
+		id: "workload_selection", name: "grep", args: {
+			path: "extension/window.ts", pattern: "lineCap|BRACKETS|prefixLength|candidate\\(|withContext|attempt\\(|row\\.file|row\\.dir",
+			i: "Inspect how BRACKETS and prefixLength affect neighbouring signature selection",
+		},
+		evidence: ["BRACKETS.test(before.preview.slice(before.prefixLength).trim())", "if (withContext)"],
 	},
 ] as const;
 

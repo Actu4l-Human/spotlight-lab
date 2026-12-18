@@ -68,6 +68,7 @@ export default function (pi: ExtensionAPI) {
 	const plan = [toolCall("smoke_grep", "grep", { pattern: "record", path: ".", i: "Find the zirconiumchronometer record" })];
 	if (!restricted) {
 		plan.push(
+			toolCall("smoke_glob", "glob", { path: "minimizer/item0[0-3]*.txt", i: "Find item019" }),
 			toolCall("smoke_source", "read", { path: "whole.ts", i: "Find the zirconiumchronometer source declaration" }),
 			toolCall("smoke_outline", "read", { path: "outlined.ts", i: "Inspect outlined source" }),
 			...bashCases.map(([id, command, i]) => toolCall(id, "bash", { command, i })),
@@ -99,7 +100,7 @@ export default function (pi: ExtensionAPI) {
 					probePath = `${file}:1-1:raw`;
 					call = toolCall("smoke_probe", "read", { path: probePath, i: "Check native recovery access" });
 				}
-			} else if (!restricted && !result.isError && ["smoke_grep", "smoke_source", "smoke_bash"].includes(result.toolCallId)) {
+			} else if (!restricted && !result.isError && ["smoke_grep", "smoke_glob", "smoke_source", "smoke_bash"].includes(result.toolCallId)) {
 				const text = result.content.find(block => block.type === "text")?.text ?? "";
 				const spill = /(?:^|\n)\[cut: ([^\r\n]+)\]\s*$/.exec(text)?.[1];
 				if (spill) {

@@ -28,13 +28,15 @@ Loading the extension alone does nothing. It needs neither a Stencil credential 
 
 **Recovery check:** At session start the shaper asks the agent to use native `read` on a small, non-sensitive marker in the session's spill directory. This adds one tool call under the normal approval policy. Until that call returns the exact marker, tool results pass through unchanged. If the check is blocked, do not override policy. A successful read establishes access at that time, not a permanent grant for every file. A subsequent failed or partial recovery disables further cuts. Restart the session after resolving access problems.
 
-Optional `SPOTLIGHT_EXT_CONFIG` is a JSON object, **not** an OMP settings namespace. For example, to include whole-file reads and shell output:
+Optional `SPOTLIGHT_EXT_CONFIG` is a JSON object, **not** an OMP settings namespace. Use exact tool names, including extension and MCP tool names. `{"tools":["*"]}` opts into all eligible direct tool results, including tools installed later. Only use this if their output is appropriate for local spill storage. For example:
 
 ```json
-{"tools":["grep","read","bash"],"budget":{"search":2600,"other":3900,"program":7800},"lineCap":400,"minSavingChars":200}
+{"tools":["grep","glob","find","read","bash","eval","task","wait","edit","write","ast_edit"],"budget":{"search":2600,"other":3900,"program":7800,"report":12000},"lineCap":400,"minSavingChars":200}
 ```
 
-The character budget includes markers and the footer. Errors, failed or incomplete shell runs, mixed blocks, pre-cut output, raw/ranged reads, instruction files and spill reads pass through. So do results containing a line larger than 4,096 UTF-8 bytes including its terminator: a line selector cannot split a single oversized row. If your host enforces a lower raw-read limit, leave shaping disabled. If the complete result cannot be saved, or the cut would save too little, the original result stays visible.
+Search covers `grep`, `glob` and `find`; program covers `bash` and `eval`; reports include `task`, `wait`, edit/write results and diffs. All other tools use `other`. Text blocks are joined with newlines and shaped together; media remain intact. Set `lexical:false` for the fixed-window evaluation control. This hook shapes returned text, not the internal candidate ranking of `find` or transcript compaction.
+
+The character budget includes markers and the footer. Errors, failed or incomplete shell runs, media-only results, pre-cut output, raw/ranged reads, instruction files and spill reads pass through. So do results containing a line larger than 4,096 UTF-8 bytes including its terminator: a line selector cannot split a single oversized row. If your host enforces a lower raw-read limit, leave shaping disabled. If the complete result cannot be saved, or the cut would save too little, the original result stays visible.
 
 `… [A-B]` and `↺ :A-B` identify omitted and previously displayed **output rows**, not source lines. Use `read` on the absolute `[cut: <path>]` as `<path>:A-B:raw` to recover them. Use smaller ranges for large gaps. This recovers only what OMP delivered to the hook. Repeated-line collapse requires identical output and source identity; it is disabled for file reads because OMP can supersede an earlier read.
 
