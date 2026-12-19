@@ -441,6 +441,14 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 	}
 
 	if (full) {
+		const label = (name: string) => {
+			const value = process.env[name];
+			return value && /^[\w.-]{1,96}$/.test(value) ? value : undefined;
+		};
+		const run = { recorderVersion: "1.7.0", runId: randomUUID(), taskId: label("SPOTLIGHT_TASK_ID"),
+			repoId: label("SPOTLIGHT_REPO_ID"), ompVersion: label("SPOTLIGHT_OMP_VERSION") };
+		const starts = new Map<string, number>();
+		let sequence = 0;
 		// Preserve each stage independently: advisor events need not have a matching execution_end.
 		for (const type of ["tool_execution_start", "tool_result", "tool_execution_end"] as const) {
 			pi.on(type, (value, ctx) => {
@@ -452,9 +460,30 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 					const sessionId = sessionManager.getSessionId();
 					const parentSessionId = recordedParentSessionId(sessionManager, sessionId);
 					const evidence = type === "tool_execution_start" ? undefined : originalEvidence(type, event, sessionManager);
+					const now = performance.now();
+					const call = JSON.stringify([sessionId, ctx.agent.kind, event.toolCallId]);
+					if (type === "tool_execution_start") {
+						if (starts.size >= MAX_PENDING) starts.delete(starts.keys().next().value!);
+						starts.set(call, now);
+					}
+					const began = starts.get(call);
+					if (type === "tool_execution_end") starts.delete(call);
+					const result = type === "tool_execution_end" ? record(event.result) : event;
+					const content = result?.content;
+					let textChars = 0, renderedLines = 0, clippedLines = 0;
+					if (Array.isArray(content)) for (const block of content) {
+						if (block?.type !== "text" || typeof block.text !== "string") continue;
+						textChars += block.text.length;
+						renderedLines++;
+						for (const _ of block.text.matchAll(/\n/g)) renderedLines++;
+						for (const _ of block.text.matchAll(/ …\[\+[\d,]+ chars: line \d+\]$/gm)) clippedLines++;
+					}
+					const capture = { ...run, sequence: ++sequence, dropped, queued, queuedBytes,
+						elapsedMs: began === undefined || type === "tool_execution_start" ? undefined : Math.round(now - began),
+						textChars, renderedLines, clippedLines };
 					append(ctx, { version: 2, at: Date.now(), sessionId, agent: ctx.agent,
-						event: evidence || parentSessionId ? { ...event, ...evidence, ...(parentSessionId ? { parentSessionId } : {}) } : event });
-				} catch { console.warn("Spotlight: non-serializable event skipped"); }
+						event: { ...event, ...evidence, capture, ...(parentSessionId ? { parentSessionId } : {}) } });
+				} catch { drop(ctx, "non-serializable event"); }
 			});
 		}
 		pi.on("agent_end", () => uploads);

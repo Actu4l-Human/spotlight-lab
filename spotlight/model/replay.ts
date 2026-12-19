@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 
 const footer = `[cut: C:\\Users\\local\\.omp\\spotlight-spills\\${'s'.repeat(22)}\\${'f'.repeat(22)}.txt]`;
 for await (const line of createInterface({ input: process.stdin })) {
-	const { items, tool, budget, intent, orders } = JSON.parse(line);
+	const { items, tool, budget, intent, orders, lineCap = 400 } = JSON.parse(line);
 	const sizes: Record<string, number> = {};
 	const text = items.join('\n');
 	const starts: number[] = [];
@@ -18,7 +18,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 		const ranked = name === 'lexical' ? undefined : order.flatMap(i =>
 			Array.from({ length: starts[i+1] - starts[i] }, (_, j) => starts[i] + j));
 		const cut = selectWindow(text, { tool, budget, intent, footer, singleFile: true,
-			lineCap: 400, minSavingChars: 200, order: ranked });
+			lineCap, minSavingChars: 200, order: ranked });
 		if (!cut) continue;
 		sizes[name] = cut.text.length;
 		const shown = new Set<number>();

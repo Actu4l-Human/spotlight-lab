@@ -4,17 +4,19 @@ The installed plugin observes main-agent and subagent tool calls without changin
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.6.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains this README, `NOTICE`, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.7.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains this README, `NOTICE`, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder
-tar -xzf omp-spotlight-recorder-1.6.1.tgz -C omp-spotlight-recorder
+tar -xzf omp-spotlight-recorder-1.7.0.tgz -C omp-spotlight-recorder
 omp install ./omp-spotlight-recorder
 ```
 
 The local install links the directory: keep it in place. Restart OMP. Alternatively skip `omp install` and add `-e ./omp-spotlight-recorder/spotlight-train.ts` to each invocation. Choose one method, not both. Do not install the whole source checkout into an extension discovery directory.
 
 ## Full training capture (1.4+)
+
+In 1.7, set `SPOTLIGHT_TASK_ID` once per independent engineering task and `SPOTLIGHT_REPO_ID` consistently per repository across hosts. Use globally unique task labels, shared by related agents and resumed runs. Set `SPOTLIGHT_OMP_VERSION` to the installed version. Labels are optional (1–96 ASCII letters, digits, dot, underscore or hyphen); missing labels are unknown, not independent families. `event.capture` includes these labels, recorder version, a random per-load runId and sequence, cumulative drops and queue size before enqueue, elapsed milliseconds from execution start where available, UTF-16 text length, rendered line count and recognized clipping markers. Counts cover received blocks, not original source lines. A run ID is not a task ID. Terminal drops may not appear until another row succeeds.
 
 1.6.1 distinguishes `unchanged` (no Spotlight steps and zero reported saving, not necessarily identical bytes) from `no_original`. `event.spotlightProcessing` preserves independent control and size flags alongside the primary reason. Native integration tested with OMP 19.8.4.
 

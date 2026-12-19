@@ -55,7 +55,8 @@ function fixture(enabled = true, defaultOut = false) {
 		asSub() { Object.assign(ctx.agent, { kind: "sub", id: "0-Explore", name: "explore", parentId: "Main" }); },
 		load(mode?: "spotlight" | "full", includeText = false, url?: string, token?: string) {
 			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined,
-				SPOTLIGHT_TRAIN_URL: url, SPOTLIGHT_COLLECTOR_TOKEN: token };
+				SPOTLIGHT_TRAIN_URL: url, SPOTLIGHT_COLLECTOR_TOKEN: token,
+				SPOTLIGHT_TASK_ID: "experiment-1", SPOTLIGHT_REPO_ID: "workspace-a", SPOTLIGHT_OMP_VERSION: "19.8.4" };
 			const previous = Object.keys(config).map(key => [key, process.env[key]] as const);
 			try {
 				for (const [key, value] of Object.entries(config)) {
@@ -112,6 +113,14 @@ test("full captures preserve original and completed events including subagent id
 		assert.deepEqual(rows.map(r => r.agent.kind), ["main", "sub", "sub", "sub"]);
 		assert.equal(rows[1].event.intent, "Inspect /project/code");
 		assert.equal(rows[1].agent.parentId, "Main");
+		const captures = rows.map(row => row.event.capture);
+		assert.deepEqual(captures.map(c => c.sequence), [1, 2, 3, 4]);
+		assert.equal(new Set(captures.map(c => c.runId)).size, 1);
+		assert.equal(captures[1].taskId, "experiment-1");
+		assert.equal(captures[2].repoId, "workspace-a");
+		assert.equal(captures[2].ompVersion, "19.8.4");
+		assert.equal(captures[2].textChars, 150000);
+		assert.ok(captures[3].elapsedMs >= 0);
 		assert.equal(rows[1].sessionId, "child-session");
 		assert.equal(rows[1].event.spotlightAnchorReason, undefined);
 		assert.equal(rows[1].event.parentSessionId, undefined);
@@ -176,6 +185,8 @@ test("full mode records same-call candidate anchors without mistaking gaps or ca
 		f.result({ toolName: "grep", content: [{ type: "text", text: shapedText }], details: { spotlight: shapedTrace } });
 		const [row] = f.rows();
 		assert.equal(row.event.spotlightAnchorReason, "eligible");
+		assert.equal(row.event.capture.clippedLines, 1);
+		assert.equal(row.event.capture.renderedLines, 4);
 		assert.deepEqual(row.event.spotlightOriginal, {
 			requests: 1, failedRequests: 0, items: 4, candidateAnchors: [[0, 0], [3, 3]],
 		});

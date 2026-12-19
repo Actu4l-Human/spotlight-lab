@@ -20,8 +20,8 @@ Build the standalone transfer archive from the project root (no `node_modules`, 
 
 ```sh
 mkdir -p dist
-tar -czf dist/omp-spotlight-recorder-1.6.1.tgz -C spotlight/extension package.json spotlight-train.ts spotlight-collector.ts README.md NOTICE
-sha256sum dist/omp-spotlight-recorder-1.6.1.tgz
+tar -czf dist/omp-spotlight-recorder-1.7.0.tgz -C spotlight/extension package.json spotlight-train.ts spotlight-collector.ts README.md NOTICE
+sha256sum dist/omp-spotlight-recorder-1.7.0.tgz
 ```
 
 ## Replay the local shaper evaluation
