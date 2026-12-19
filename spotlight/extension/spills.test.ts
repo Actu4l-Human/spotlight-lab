@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
@@ -134,6 +135,25 @@ test("resuming existing history protects it without creating a store for absent 
 	resumed.close();
 	next.publish("x");
 	assert.equal(existsSync(history.path), false);
+});
+
+test("upgraded sessions protect legacy spills and retain their original quota accounting", t => {
+	const { dir, cwd } = fixture(t);
+	const old = join(dir, createHash("sha256").update("old", "utf16le").digest("hex"));
+	mkdirSync(old, { recursive: true, mode: 0o700 });
+	writeFileSync(join(old, ".spotlight-session-v1"), "", { mode: 0o600 });
+	const path = join(old, "724e3033-6d55-4c34-b459-dd84c501d352.txt");
+	writeFileSync(path, "held", { mode: 0o600 });
+	expire(path);
+	const reader = new SpillStore({ dir });
+	const writer = new SpillStore({ dir, maxBytes: 4, maxAgeMs: 60000 });
+	t.after(() => { reader.close(); writer.close(); });
+	reader.resume("old", cwd);
+	assert.throws(() => writer.reserve("new", cwd).publish("x"));
+	assert.equal(readFileSync(path, "utf8"), "held");
+	reader.close();
+	writer.reserve("new", cwd).publish("x");
+	assert.equal(existsSync(path), false);
 });
 
 test("another process protects active history and a dead owner cannot pin it forever", { timeout: 10_000 }, async t => {

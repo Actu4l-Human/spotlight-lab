@@ -8,6 +8,24 @@ cap, seen-collapse, lexical window) plus a spill file and read-back footer, with
 - `03-own-model.md` — how we make our own Spotlight *model*: the contract to satisfy, three routes from
 "any chat model behind our own route" to a distilled local scorer, and the order of work.
 
+## Capture upstream Spotlight on another machine
+
+Use the **passive recorder**, not the local shaper, for remote work with upstream Spotlight/Whiskers. See the [install, consent, and capture guide](extension/README.md). Use `SPOTLIGHT_TRAIN=spotlight` for metadata only; this mode suppresses the local shaper, including its recovery check. Never assume an untraced or score-free call is a Whiskers label.
+
+Build the standalone transfer archive from the project root (no `node_modules`, training data, credentials, local shaper or tests):
+
+```sh
+mkdir -p dist
+tar -czf dist/omp-spotlight-recorder-1.0.0.tgz -C spotlight/extension package.json spotlight-train.ts README.md
+sha256sum dist/omp-spotlight-recorder-1.0.0.tgz
+```
+
+## Replay the local shaper evaluation
+
+`bun spotlight/extension/workload.ts --revision fcb9789` compares native OMP, fixed windows and lexical selection on four scripted tasks over committed repository files. Use `--task legacy` for the original five calls or `--repeat 3` to rotate the order. The harness uses isolated profiles, an offline scripted provider and the OMP tokenizer. It does not open real session histories or measure provider billing or unscripted task success.
+
+On OMP 19.8.2 the four-task run covered 16 primary calls and 31 evidence checks per mode. Native/fixed/lexical costs including one-time guidance, extra calls and tool text were 7,374/9,453/8,042 estimated o200k tokens. Every mode ultimately retained all evidence; fixed needed seven recovery reads and lexical two, including a deliberate recovery test. The original task alone improved from 3,006 to 2,827 lexical tokens after reducing the prompt, marker and path lengths. This was not a net win across short independent sessions. Keep the local shaper opt-in.
+
 ## Run the local shaper
 
 From the repository root, with upstream Spotlight disabled, opt in for one session:

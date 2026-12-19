@@ -1,5 +1,5 @@
 /** Opt in with SPOTLIGHT_EXT=1. No recording, credential or model required. */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { SpillStore } from "./spills";
@@ -15,7 +15,7 @@ interface ExtensionAPI {
 	getActiveTools(): string[];
 }
 
-const GUIDE = "Local Spotlight: … [A-B] omits lines, ↺ :A-B marks previously shown lines. These are 1-based lines of the received tool output, NOT source file numbers. For gaps or clipped lines use read on the absolute [cut: path] footer as path:A-B:raw. Recover before expiry; if unavailable rerun the original tool more narrowly.";
+const GUIDE = "Local Spotlight: …/↺ are omitted/seen output rows, not source lines. Recover via [cut: path] → read path:A-B:raw.";
 const SEARCH = ["grep", "find", "glob"];
 const REPORT = ["task", "wait", "edit", "write", "ast_edit"];
 const MUTATION = ["edit", "write", "delete", "ast_edit"];
@@ -34,7 +34,7 @@ function oversizedLine(text: string): boolean {
 }
 const NOTICE = /\[cut:|local:\/\/|(?:^|\n)\s*(?:↺ :\d|… \[(?:lines )?\d|\[?(?:showing (?:lines|files) \d|\d+ more lines in |more than \d+ matches|output truncated|truncated by ))/i;
 const INSTRUCTION = /(?:^|[\\/])(?:(?:agents\.md|claude\.md|gemini\.md|skill\.md|\.cursorrules|copilot-instructions\.md)$|\.(?:omp|claude)[\\/])/i;
-const SPILL_NAME = /^([a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})\.txt$/i;
+const SPILL_NAME = /^([\w-]{22}|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})\.txt$/i;
 
 function fields(value: unknown): Fields {
 	return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : {};
@@ -53,7 +53,8 @@ interface Settings {
 	storage: { dir?: string; maxBytes: number; maxAgeMs: number };
 }
 function settings(): Settings | undefined {
-	if (process.env.SPOTLIGHT_EXT !== "1" || /^(1|true|yes|on)$/i.test(process.env.PI_SPOTLIGHT_EXPERIMENT ?? "")) return;
+	if (process.env.SPOTLIGHT_EXT !== "1" || process.env.SPOTLIGHT_TRAIN === "spotlight" ||
+		/^(1|true|yes|on)$/i.test(process.env.PI_SPOTLIGHT_EXPERIMENT ?? "")) return;
 	const parsed: unknown = JSON.parse(process.env.SPOTLIGHT_EXT_CONFIG ?? "{}");
 	const config = fields(parsed);
 	if (config !== parsed || (config.enabled !== undefined && config.enabled !== true)) return;
@@ -149,12 +150,14 @@ export default function spotlight(pi: ExtensionAPI): void {
 			if (conflict || !pi.getActiveTools().includes("read")) return;
 			if (!probe) {
 				const check = store.reserve(session, ctx.cwd);
-				check.publish(check.id);
-				probe = { path: check.path, id: check.id, status: "pending" };
+				const marker = randomBytes(6).toString("hex");
+				check.publish(marker);
+				probe = { path: check.path, id: marker, status: "pending" };
 			}
+			if (probe.status === "failed") return;
 			const prompt = [...event.systemPrompt];
 			if (!prompt.includes(GUIDE)) prompt.push(GUIDE);
-			if (probe.status === "pending") prompt.push(`Before other tools, use native read once to verify access to this non-sensitive marker. If denied, do not retry or bypass policy; continue unshaped.\nSpotlight recovery check: read ${probe.path}:1-1:raw`);
+			if (probe.status === "pending") prompt.push(`First, once only:\nSpotlight recovery check: read ${probe.path}:1-1:raw`);
 			return { systemPrompt: prompt };
 		}
 		if (type === "turn_end" || type === "agent_end") {

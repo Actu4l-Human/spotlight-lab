@@ -60,12 +60,15 @@ function assertWithin(dir: string, path: string): void {
 function assertProbe(events: Event[], spillDir: string, denied = false): void {
 	assert.equal(results(events)[0]?.toolCallId, "smoke_probe", "The guided check must precede every other tool");
 	const path = readPath(events, "smoke_probe");
-	const probe = /^([^\r\n]+[\\/]([a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})\.txt):1-1:raw$/i.exec(path);
-	assert.ok(probe, "The guided check must be a raw one-line read of a UUID-named marker");
+	const probe = /^([^\r\n]+[\\/][\w-]{22}\.txt):1-1:raw$/.exec(path);
+	assert.ok(probe, "The guided check must be a raw one-line read of a compact marker");
 	assertWithin(spillDir, probe[1]);
 	const { text } = result(events, "smoke_probe", "read", denied);
 	if (denied) assert.match(text, /Synthetic recovery access denied/);
-	else assert.equal(text, probe[2], "Native read did not return the exact marker");
+	else {
+		assert.match(text, /^[a-f\d]{12}$/);
+		assert.equal(text, readFileSync(probe[1], "utf8"), "Native read did not return the exact marker");
+	}
 }
 
 function assertRecovery(events: Event[], spillDir: string, id: string, original: string, shaped: string): void {

@@ -57,6 +57,7 @@ function hasCredentials(value: string): boolean {
 
 function metadata(value: unknown, limit: number): string | undefined {
 	if (typeof value !== "string" || value.length > limit || /[\x00-\x1f\x7f]|:\/\//.test(value) || hasCredentials(value)) return;
+	if (/[a-z]:[\\/]|\\\\|(?:^|[\s"'`=(])\/[\w.-]/i.test(value)) return;
 	return value.trim() ? value : undefined;
 }
 
@@ -141,8 +142,8 @@ function openCapture(path: string, cwd: string, isDefault: boolean): number {
 		throw new Error("Invalid capture path");
 	}
 	const parent = dirname(path);
-	if (isDefault && within(realpathSync(cwd), parent) !== undefined) {
-		throw new Error("Default capture is in the workspace");
+	if (within(realpathSync(cwd), parent) !== undefined) {
+		throw new Error("Capture is in the workspace");
 	}
 	// Walk to the existing ancestor before mkdir so a symlink does not route creation elsewhere.
 	let existing = parent;
@@ -159,15 +160,13 @@ function openCapture(path: string, cwd: string, isDefault: boolean): number {
 		if (relative(existing, actual) !== "") throw new Error("Unsafe capture directory");
 		break;
 	}
-	if (isDefault) {
-		// A home directory can itself be in a Git checkout, including a linked worktree.
-		for (let folder = existing; ; folder = dirname(folder)) {
-			const marker = lstatSync(join(folder, ".git"), { throwIfNoEntry: false });
-			if (marker) throw new Error("Default capture is in a Git checkout");
-			if (dirname(folder) === folder) break;
-		}
-		if (existing !== parent) mkdirSync(parent, { recursive: true, mode: 0o700 });
+	// A user-selected destination can also be in a checkout, including a linked worktree.
+	for (let folder = existing; ; folder = dirname(folder)) {
+		const marker = lstatSync(join(folder, ".git"), { throwIfNoEntry: false });
+		if (marker) throw new Error("Capture is in a Git checkout");
+		if (dirname(folder) === folder) break;
 	}
+	if (existing !== parent) mkdirSync(parent, { recursive: true, mode: 0o700 });
 	const dir = statSync(parent);
 	// Windows file privacy depends on the directory's inherited ACL, not on POSIX modes.
 	if (!dir.isDirectory() || (process.getuid && (dir.uid !== process.getuid() || (dir.mode & (isDefault ? 0o077 : 0o022))))) {
@@ -176,8 +175,48 @@ function openCapture(path: string, cwd: string, isDefault: boolean): number {
 	return openSync(path, "wx", 0o600);
 }
 
+// Never spread upstream details: request contains conversation text, commands and paths.
+const PUBLIC_TOOLS = ["read", "grep", "glob", "find", "bash", "eval", "task", "wait", "edit", "write", "ast_edit", "ast_grep", "lsp", "web_search"];
+const STEPS = ["none", "outline", "docs", "fold", "seen", "window", "valve", "line-cap", "plain-cap", "compact", "dump", "test-runs"];
+function count(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function traceSummary(tool: string, details: unknown) {
+	const trace = record(record(details)?.spotlight);
+	if (!trace || trace.tool !== tool || !Number.isSafeInteger(trace.savedTokens)) return { status: "untraced" };
+	const original = record(trace.original);
+	const request = record(trace.request);
+	const model = request?.model;
+	const thinking = request?.thinking;
+	const scoreFree = trace.scoreFree === true;
+	const heat = original?.heat;
+	const why = original?.why;
+	const lines = count(original?.lines);
+	const limit = Math.min(lines ?? 0, 5000);
+	// Heat is an ordinal rank (0..9), not a wire score. Never infer a model from a cut alone.
+	const ranks = typeof heat === "string" && heat.length <= limit && /^[0-9-]+$/.test(heat) ? heat : undefined;
+	const ranked = !scoreFree && !!request && ranks !== undefined && /\d/.test(ranks);
+	const steps = Array.isArray(trace.steps) ? trace.steps.slice(0, 16).filter(step => STEPS.includes(step)) : [];
+	return {
+		status: scoreFree ? "score-free" : ranked ? "ranked" : "traced",
+		spotlight: {
+			steps, holdout: trace.holdout === true, scoreFree,
+			model: typeof model === "string" && /^whiskers-(?:latest|\d{1,3}\.\d{1,3}\.\d{1,3})$/.test(model) ? model : request ? "other" : undefined,
+			thinking: typeof thinking === "string" && ["low", "med", "high", "max"].includes(thinking) ? thinking : undefined,
+			inChars: count(trace.inChars), outChars: count(trace.outChars), plainChars: count(trace.plainChars),
+			inTokens: count(trace.inTokens), outTokens: count(trace.outTokens), plainTokens: count(trace.plainTokens),
+			savedTokens: trace.savedTokens, cappedTokens: count(trace.cappedTokens),
+			lines, start: count(original?.start), heat: ranks,
+			why: typeof why === "string" && why.length <= limit && /^[asncbrf-]+$/.test(why) ? why : undefined,
+		},
+	};
+}
+
 export default function spotlightTrain(pi: ExtensionAPI): void {
-	if (process.env.SPOTLIGHT_TRAIN !== "1") return;
+	const traceMode = process.env.SPOTLIGHT_TRAIN === "spotlight";
+	if (!traceMode && process.env.SPOTLIGHT_TRAIN !== "1") return;
+	const includeText = !traceMode || process.env.SPOTLIGHT_TRAIN_TEXT === "1";
 	const configuredOut = process.env.SPOTLIGHT_TRAIN_OUT;
 	const path = configuredOut ?? join(homedir(), ".omp", "spotlight-training", `spotlight-train-${randomUUID()}.jsonl`);
 	const configuredMin = Number(process.env.SPOTLIGHT_TRAIN_MIN ?? 400);
@@ -185,6 +224,7 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 	const key = randomBytes(32);
 	const pseudonym = (...parts: string[]) => createHmac("sha256", key).update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 	const pending = new Map<string, { tool: Tool; intent: string }>();
+	const observations = new Map<string, { tool: Tool; intent: string; source: string; args: CallArgs; text: string; lines: number }>();
 	let fd: number | undefined;
 	let written = 0;
 	let stopped = false;
@@ -193,6 +233,7 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		if (stopped) return;
 		stopped = true;
 		pending.clear();
+		observations.clear();
 		if (fd !== undefined) {
 			try { closeSync(fd); }
 			catch { warning ??= "could not close its capture file"; }
@@ -204,14 +245,35 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		else console.warn(message);
 	};
 
+	function append(ctx: ExtensionContext, data: object) {
+		const row = JSON.stringify(data) + "\n";
+		const bytes = Buffer.byteLength(row);
+		if (written + bytes > MAX_FILE_BYTES) {
+			stop(ctx, "capture reached its 16 MiB limit");
+			return;
+		}
+		try {
+			fd ??= openCapture(path, ctx.cwd, configuredOut === undefined);
+			if (writeSync(fd, row) !== bytes) throw new Error("Incomplete capture write");
+			written += bytes;
+		} catch {
+			if (fd !== undefined) {
+				try { ftruncateSync(fd, written); }
+				catch { /* A failed device may not allow rolling back a partial row. */ }
+			}
+			stop(ctx, "could not create or write a private capture file");
+		}
+	}
+
 	// OMP strips the traced `i` out of execution args before tool_call; execution_start exposes it separately.
-	pi.on("tool_execution_start", (value, ctx) => {
+	if (includeText) pi.on("tool_execution_start", (value, ctx) => {
 		const event = record(value);
 		if (stopped || ctx.agent.kind !== "main" || event?.type !== "tool_execution_start" || !id(event.toolCallId)) return;
 		const session = ctx.sessionManager.getSessionId();
 		if (!id(session)) return;
 		const call = pseudonym("call", session, event.toolCallId);
 		pending.delete(call);
+		observations.delete(call);
 		if (!isTool(event.toolName)) return;
 		const intent = metadata(event.intent, 512);
 		if (!intent) return;
@@ -226,13 +288,33 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		const event = record(value);
 		if (stopped || ctx.agent.kind !== "main" || event?.type !== "tool_execution_end" || !id(event.toolCallId)) return;
 		const session = ctx.sessionManager.getSessionId();
-		if (id(session)) pending.delete(pseudonym("call", session, event.toolCallId));
+		if (!id(session)) return;
+		const callId = pseudonym("call", session, event.toolCallId);
+		pending.delete(callId);
+		const observed = observations.get(callId);
+		observations.delete(callId);
+		if (!traceMode || !id(event.toolName)) return;
+		// Generic tools can be ranked after tool_result. Read the completed event, not the earlier hook.
+		const result = record(event.result);
+		const failed = event.isError !== false || result?.isError === true;
+		const tool = event.toolName;
+		append(ctx, {
+			version: 1, at: Date.now(), callId, sessionId: pseudonym("session", session),
+			tool: PUBLIC_TOOLS.includes(tool) ? tool : "other",
+			...(failed ? { status: "error" } : traceSummary(tool, result?.details)),
+			observation: !failed && observed?.tool === tool ? observed : undefined,
+		});
 	});
 	for (const event of ["turn_end", "agent_end", "session_start", "session_clear", "session_switch", "session_branch"] as const) {
-		pi.on(event, (_event, ctx) => { if (ctx.agent.kind === "main") pending.clear(); });
+		pi.on(event, (_event, ctx) => {
+			if (ctx.agent.kind !== "main") return;
+			pending.clear();
+			observations.clear();
+		});
 	}
 	pi.on("session_shutdown", (_event, ctx) => { if (ctx.agent.kind === "main") stop(ctx); });
 
+	if (!includeText) return;
 	pi.on("tool_result", (value, ctx) => {
 		const result = record(value);
 		if (stopped || ctx.agent.kind !== "main" || result?.type !== "tool_result" || !id(result.toolCallId)) return;
@@ -252,22 +334,12 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		const intent = ((started?.tool === tool ? started.intent : undefined) ?? metadata(input.i, 512))?.trim() ?? fallback;
 		const source = `${tool} ${args.path}`;
 		const lines = (text.match(/\n/g)?.length ?? 0) + 1;
-		const row = JSON.stringify({ at: Date.now(), tool, callId, sessionId: pseudonym("session", session), intent, source, args, text, lines }) + "\n";
-		const bytes = Buffer.byteLength(row);
-		if (written + bytes > MAX_FILE_BYTES) {
-			stop(ctx, "capture reached its 16 MiB limit");
-			return;
-		}
-		try {
-			fd ??= openCapture(path, ctx.cwd, configuredOut === undefined);
-			if (writeSync(fd, row) !== bytes) throw new Error("Incomplete capture write");
-			written += bytes;
-		} catch {
-			if (fd !== undefined) {
-				try { ftruncateSync(fd, written); }
-				catch { /* A failed device may not allow rolling back a partial row. */ }
-			}
-			stop(ctx, "could not create or write a private capture file");
+		const observation = { tool, intent, source, args, text, lines };
+		if (traceMode) {
+			if (observations.size >= MAX_PENDING) observations.delete(observations.keys().next().value!);
+			observations.set(callId, observation);
+		} else {
+			append(ctx, { at: Date.now(), callId, sessionId: pseudonym("session", session), ...observation });
 		}
 	});
 }

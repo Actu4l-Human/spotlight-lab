@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	closeSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, rmdirSync,
 	statSync, unlinkSync, writeFileSync, type Stats,
@@ -8,10 +8,12 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const DEFAULT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
-const SESSION = /^[0-9a-f]{64}$/;
+// Keep previously issued absolute paths recoverable and counted against quota.
+const SESSION = /^(?:[\w-]{22}|[0-9a-f]{64})$/;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-const SPILL = new RegExp(`^${UUID}\\.txt$`);
-const TEMP = new RegExp(`^\\.pending-([1-9][0-9]{0,9})-${UUID}$`);
+const ID = `(?:[A-Za-z0-9_-]{22}|${UUID})`;
+const SPILL = new RegExp(`^${ID}\\.txt$`);
+const TEMP = new RegExp(`^\\.pending-([1-9][0-9]{0,9})-(${ID})$`);
 const LEASE = new RegExp(`^\\.active-([1-9][0-9]{0,9})-${UUID}$`);
 const CLAIM = new RegExp(`^\\.spotlight-txn-([1-9][0-9]{0,9})-${UUID}$`);
 const OWNER = ".spotlight-session-v1";
@@ -54,7 +56,7 @@ function safeAncestor(stat: Stats): boolean {
 }
 
 function sessionKey(sessionId: string): string {
-	return createHash("sha256").update(sessionId, "utf16le").digest("hex");
+	return createHash("sha256").update(sessionId, "utf16le").digest().subarray(0, 16).toString("base64url");
 }
 
 function alive(pid: number): boolean {
@@ -94,16 +96,18 @@ export class SpillStore {
 
 	reserve(sessionId: string, cwd: string): { id: string; path: string; publish(text: string): void } {
 		const session = sessionKey(sessionId);
-		const id = randomUUID();
+		const id = randomBytes(16).toString("base64url");
 		const path = join(this.#root, session, `${id}.txt`);
 		return { id, path, publish: text => this.#publish(session, id, path, cwd, text) };
 	}
 
 	resume(sessionId: string, cwd: string): void {
 		const session = sessionKey(sessionId);
-		if (this.#leases.has(session) || !this.#prepareRoot(cwd, false) || !this.#session(session, false)) return;
-		this.#transaction(() => {
-			if (this.#session(session, false)) this.#lease(session);
+		if (!this.#prepareRoot(cwd, false)) return;
+		const legacy = createHash("sha256").update(sessionId, "utf16le").digest("hex");
+		const existing = [session, legacy].filter(key => !this.#leases.has(key) && this.#session(key, false));
+		if (existing.length) this.#transaction(() => {
+			for (const key of existing) if (this.#session(key, false)) this.#lease(key);
 		});
 	}
 
@@ -257,7 +261,7 @@ export class SpillStore {
 				const stat = lstat(path);
 				if (!stat?.isFile()) continue;
 				if (!active && privateMode(stat) && stat.mtimeMs <= cutoff && !alive(Number(temp[1])) &&
-					(stat.nlink === 1 || (stat.nlink === 2 && this.#isPublishedLink(dir, name, path)))) {
+					(stat.nlink === 1 || (stat.nlink === 2 && this.#isPublishedLink(dir, temp[2], path)))) {
 					remove(path);
 					remaining--;
 				} else bytes += stat.size;
@@ -280,9 +284,9 @@ export class SpillStore {
 		return bytes;
 	}
 
-	#isPublishedLink(dir: string, name: string, temp: string): boolean {
+	#isPublishedLink(dir: string, id: string, temp: string): boolean {
 		const pending = lstatSync(temp, { bigint: true });
-		const published = lstatSync(join(dir, `${name.slice(-36)}.txt`), { bigint: true, throwIfNoEntry: false });
+		const published = lstatSync(join(dir, `${id}.txt`), { bigint: true, throwIfNoEntry: false });
 		return !!published?.isFile() && published.dev === pending.dev && published.ino === pending.ino;
 	}
 

@@ -76,7 +76,7 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 	}
 	successful(install, "local package install");
 
-	function turn(mode: "baseline" | "disabled" | "enabled") {
+	function turn(mode: "baseline" | "disabled" | "enabled" | "upstream") {
 		const output = join(root, `${mode}.jsonl`);
 		const promptDigests = join(root, `${mode}-system-prompts`);
 		const stdout = successful(run([
@@ -87,6 +87,7 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 		], {
 			...env, SPOTLIGHT_SMOKE_PROMPT_DIGESTS: promptDigests, SPOTLIGHT_TRAIN_OUT: output,
 			...(mode === "disabled" ? {} : { SPOTLIGHT_TRAIN: "spotlight" }),
+			...(mode === "upstream" ? { PI_SPOTLIGHT_EXPERIMENT: "1" } : {}),
 		}), `${mode} turn`);
 		const events: Event[] = stdout.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
 		assert.deepEqual(events.filter(event => event.type === "tool_execution_start")
@@ -115,4 +116,12 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 		assert.ok(!portableCapture.includes(marker), "The recorder wrote raw turn data");
 	}
 	assert.doesNotMatch(captured, /"(?:text|content|observation|intent|prompt|user|source|args|path|cwd)"\s*:/i);
+
+	// Exercise real deterministic upstream Spotlight. Offline, no account or ranking service.
+	const upstream = turn("upstream");
+	const trace = JSON.parse(readFileSync(upstream.output, "utf8").trim());
+	assert.ok(trace.status === "traced" || trace.status === "score-free", "Expected native Spotlight trace, not an inferred ranking");
+	assert.equal(trace.tool, "read");
+	assert.ok(trace.spotlight.inTokens > 0 && trace.spotlight.outTokens > 0);
+	assert.equal(trace.observation, undefined);
 });

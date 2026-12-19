@@ -67,6 +67,22 @@ function spill(output: string | undefined): string {
 	return path;
 }
 
+test("passive upstream recording suppresses the local shaper even if both are requested", () => {
+	const old = process.env.SPOTLIGHT_TRAIN;
+	try {
+		process.env.SPOTLIGHT_TRAIN = "spotlight";
+		const f = fixture({}, true, false);
+		try {
+			assert.equal(f.emit("before_agent_start", { systemPrompt: [] }), undefined);
+			assert.equal(f.result("passive"), undefined);
+			assert.equal(existsSync(f.spillDir), false);
+		} finally { f.close(); }
+	} finally {
+		if (old === undefined) delete process.env.SPOTLIGHT_TRAIN;
+		else process.env.SPOTLIGHT_TRAIN = old;
+	}
+});
+
 test("unverified or denied native recovery leaves results intact", () => {
 	const f = fixture({}, true, false);
 	try {

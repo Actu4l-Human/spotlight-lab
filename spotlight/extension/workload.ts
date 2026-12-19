@@ -103,7 +103,7 @@ function replay(task: Task, mode: Mode, round: number, workspace: string): Repla
 	if (mode === "native") assert.ok(!probe && frames.every(frame => !frame.guidance), `${label}: native run received Spotlight guidance`);
 	else {
 		const path = calls.get(probeId)?.arguments.path;
-		assert.ok(path?.endsWith(rawFromFirst) && probe?.tool === "read" && !probe.isError, `${label}: did not complete the native recovery probe`);
+		assert.ok(path && path.endsWith(rawFromFirst) && probe?.tool === "read" && !probe.isError, `${label}: did not complete the native recovery probe`);
 		assert.equal(calls.keys().next().value, probeId, `${label}: probe was not the first call`);
 		const file = path.slice(0, -rawFromFirst.length);
 		checkSpill(spills, file);
@@ -149,7 +149,7 @@ const sum = (values: Iterable<number>) => { let total = 0; for (const value of v
 const ms = (value: number) => Math.round(value * 100) / 100;
 function latency(samples: number[]) {
 	if (!samples.length) return { n: 0, min: null, p50: null, p95: null, max: null };
-	const sorted = samples.toSorted((a, b) => a - b);
+	const sorted = samples.sort((a, b) => a - b);
 	const at = (q: number) => ms(sorted[Math.ceil(q * sorted.length) - 1]);
 	return { n: samples.length, min: ms(sorted[0]), p50: at(0.5), p95: at(0.95), max: at(1) };
 }

@@ -20,10 +20,10 @@ function within(dir: string, file: string): boolean {
 	return rest !== "" && !isAbsolute(rest) && rest !== ".." && !rest.startsWith(`..${sep}`);
 }
 
-const uuidFile = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}\.txt$/i;
+const spillFile = /^[\w-]{22}\.txt$/;
 
 function checkSpill(dir: string | undefined, file: string): void {
-	if (!dir || !isAbsolute(file) || !uuidFile.test(basename(file)) || !within(dir, file) || !within(dir, realpathSync(file))) {
+	if (!dir || !isAbsolute(file) || !spillFile.test(basename(file)) || !within(dir, file) || !within(dir, realpathSync(file))) {
 		throw new Error("Scripted model refused a recovery path outside the test spill directory");
 	}
 }

@@ -9,8 +9,8 @@ type Handler = Parameters<Parameters<typeof spotlightTrain>[0]["on"]>[1];
 const text = "export function connect() {\n\treturn openConnection();\n}";
 const file = "src/client.ts";
 
-function fixture(enabled = true, defaultOut = false, outsideCheckout = false) {
-	const root = mkdtempSync(join(outsideCheckout ? tmpdir() : process.cwd(), ".spotlight-train-test-"));
+function fixture(enabled = true, defaultOut = false) {
+	const root = mkdtempSync(join(tmpdir(), ".spotlight-train-test-"));
 	const cwd = join(root, "workspace");
 	const home = join(root, "profile");
 	const out = join(root, "recording.jsonl");
@@ -40,10 +40,11 @@ function fixture(enabled = true, defaultOut = false, outsideCheckout = false) {
 		out,
 		warnings,
 		setSession(id: string) { session = id; },
-		load() {
-			const previous = Object.keys(env).map(key => [key, process.env[key]] as const);
+		load(mode?: "spotlight", includeText = false) {
+			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined };
+			const previous = Object.keys(config).map(key => [key, process.env[key]] as const);
 			try {
-				for (const [key, value] of Object.entries(env)) {
+				for (const [key, value] of Object.entries(config)) {
 					if (value === undefined) delete process.env[key];
 					else process.env[key] = value;
 				}
@@ -80,6 +81,53 @@ function fixture(enabled = true, defaultOut = false, outsideCheckout = false) {
 	};
 }
 
+const upstream = {
+	tool: "read", steps: ["window"], inTokens: 1500, outTokens: 400, plainTokens: 1400, savedTokens: 1000,
+	request: { model: "whiskers-latest", thinking: "low", intent: "private-intent", task: "private-task", said: "private-message", commands: ["private-command"], source: "private-path", probe: "private-probe" },
+	original: { url: "local://123.log", lines: 3, start: 1, path: "private-path", heat: "9-0", why: "asb", kept: [[1, 2]], rank: { values: ["zz0000"], parts: ["Spotlight"] } },
+};
+
+test("trace observer captures final upstream decisions, not prompts, raw results or custom tool names", () => {
+	const f = fixture();
+	try {
+		f.load("spotlight");
+		f.start("private-intent"); f.result();
+		const end = (toolName: string, details: unknown) => f.emit("tool_execution_end", {
+			toolName, toolCallId: "call-original", isError: false, result: { details, content: [{ type: "text", text }] },
+		});
+		assert.equal(end("read", { spotlight: upstream }), undefined);
+		end("private-mcp", { spotlight: { ...upstream, tool: "private-mcp", scoreFree: true, holdout: true } });
+		end("bash", {});
+		const rows = f.rows();
+		assert.deepEqual(rows.map(row => row.status), ["ranked", "score-free", "untraced"]);
+		assert.equal(rows[0].spotlight.model, "whiskers-latest");
+		assert.equal(rows[0].spotlight.savedTokens, 1000);
+		assert.equal(rows[0].spotlight.heat, "9-0");
+		assert.equal(rows[0].spotlight.why, "asb");
+		assert.equal(rows[1].spotlight.holdout, true);
+		assert.doesNotMatch(JSON.stringify(rows), /private-|call-original|session-original|local:\/\/|openConnection|client\.ts/);
+	} finally { f.close(); }
+});
+
+test("explicit text capture joins approved observations only, keeps upstream state private and skips sensitive results", () => {
+	const f = fixture();
+	try {
+		f.load("spotlight", true);
+		const finish = () => f.emit("tool_execution_end", { toolName: "read", toolCallId: "call-original", isError: false,
+			result: { details: { spotlight: upstream } } });
+		f.start("Find connection"); f.result(); finish();
+		f.result({ content: [{type: "text", text: "API_KEY=fixture-must-not-appear"}] }); finish();
+		f.result(); f.emit("session_switch"); finish();
+		const rows = f.rows();
+		assert.equal(rows.length, 3);
+		assert.equal(rows[0].observation.text, text);
+		assert.equal(rows[0].observation.intent, "Find connection");
+		assert.equal(rows[1].observation, undefined);
+		assert.equal(rows[2].observation, undefined);
+		assert.doesNotMatch(JSON.stringify(rows), /private-task|private-message|private-command|fixture-must-not-appear/);
+	} finally { f.close(); }
+});
+
 test("loading alone does not record even with an output path configured", () => {
 	const f = fixture(false);
 	try {
@@ -90,7 +138,7 @@ test("loading alone does not record even with an output path configured", () => 
 });
 
 test("default capture is outside the workspace and owner-only on POSIX", () => {
-	const f = fixture(true, true, true);
+	const f = fixture(true, true);
 	try {
 		f.load();
 		f.result();
@@ -104,6 +152,29 @@ test("default capture is outside the workspace and owner-only on POSIX", () => {
 			assert.equal(statSync(dir).mode & 0o077, 0);
 			assert.equal(statSync(path).mode & 0o077, 0);
 		}
+	} finally { f.close(); }
+});
+
+test("custom destinations in checkouts are rejected before capture", () => {
+	const f = fixture();
+	try {
+		mkdirSync(join(f.cwd, "..", ".git"));
+		f.load("spotlight");
+		f.emit("tool_execution_end", { toolName: "read", toolCallId: "a", isError: false, result: {} });
+		assert.throws(() => statSync(f.out), { code: "ENOENT" });
+		assert.equal(f.warnings.length, 1);
+	} finally { f.close(); }
+});
+
+test("absolute locations in optional intent metadata use the safe relative fallback", () => {
+	const f = fixture();
+	try {
+		f.load("spotlight", true);
+		for (const location of ["Z:/Client/private.ts", "/opt/client/file.ts", "\\\\server\\client\\file.ts"]) {
+			f.start(`Inspect ${location}`); f.result();
+			f.emit("tool_execution_end", { toolName: "read", toolCallId: "call-original", isError: false, result: {} });
+		}
+		assert.deepEqual(f.rows().map(row => row.observation.intent), Array(3).fill("Read src/client.ts"));
 	} finally { f.close(); }
 });
 
