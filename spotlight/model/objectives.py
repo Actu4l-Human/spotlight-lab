@@ -55,19 +55,49 @@ def train_objectives(groups, labels):
 def aligned(items, truth, event):
     # Recover candidate coordinates, never infer the missing content of an unscored line.
     mask = event.get('heat', '')
-    if not mask or mask.replace('-', '') != heat(truth) or any('\n' in item for item in items):
+    if (not isinstance(mask, str) or not mask or len(items) != len(truth) or len(truth) < 2
+            or mask.replace('-', '') != heat(truth) or any('\n' in item for item in items)):
         return None
     indices = [i for i, ch in enumerate(mask) if ch != '-']
-    original = event.get('text', '').splitlines()
-    for rendered, candidate in event.get('anchors', []):
-        if not (0 <= rendered < len(original) and 0 <= candidate < len(items)) or original[rendered] != items[candidate]:
+    text = event.get('text')
+    rendered = text.replace('\r\n', '\n').split('\n') if isinstance(text, str) else []
+
+    # The recorder emits ordered pairs of rendered row and wire candidate ordinal.
+    # The two coordinate systems can only be equated if the entire render is verified.
+    anchors = event.get('anchors', ())
+    if not isinstance(anchors, (list, tuple)):
+        return None
+    previous_row = previous_candidate = -1
+    for anchor in anchors:
+        if not isinstance(anchor, (list, tuple)) or len(anchor) != 2:
             return None
-    exact = len(original) == len(mask) and [original[i] for i in indices] == items
-    if not exact:
-        original = [''] * len(mask)
-        for i, text in zip(indices, items, strict=True):
-            original[i] = text
-    return original, indices, exact
+        row, candidate = anchor
+        if (type(row) is not int or not previous_row < row < len(rendered)
+                or type(candidate) is not int or not previous_candidate < candidate < len(items)
+                or rendered[row] != items[candidate]):
+            return None
+        previous_row, previous_candidate = row, candidate
+
+    # Some renders include a newline terminator that is not represented in the heat.
+    terminal = len(rendered) == len(mask) + 1 and rendered[-1] == ''
+    if len(rendered) - terminal == len(mask) and all(rendered[i] == item for i, item in zip(indices, items)):
+        # A shaped render can have the same row count (e.g. a one-line gap), so a
+        # known placeholder is not authoritative text at an unscored coordinate.
+        import re
+
+        marker = re.compile(r'^(?:… \[(?:lines? )?\d+(?:-\d+)?\]|↺ :\d+(?:-\d+)?|\[cut: .+\])$'
+                            r'| …\[\+[\d,]+ chars: line \d+\]$')
+        if not any(ch == '-' and marker.search(row) for ch, row in zip(mask, rendered)):
+            if any(row != indices[candidate] for row, candidate in anchors):
+                return None
+            if terminal:
+                rendered.pop()
+            return rendered, indices, True
+
+    rows = [''] * len(mask)
+    for i, item in zip(indices, items):
+        rows[i] = item
+    return rows, indices, False
 
 
 def evaluate(root, name, train, valid, events):
