@@ -26,7 +26,7 @@ sha256sum dist/omp-spotlight-recorder-1.5.1.tgz
 
 ## Replay the local shaper evaluation
 
-`bun spotlight/extension/workload.ts --revision fcb9789` compares native OMP, fixed windows and lexical selection on four scripted tasks over committed repository files. Use `--task legacy` for the original five calls or `--repeat 3` to rotate the order. The harness uses isolated profiles, an offline scripted provider and the OMP tokenizer. It does not open real session histories or measure provider billing or unscripted task success.
+`bun spotlight/extension/workload.ts --revision HEAD` compares native OMP, fixed windows and lexical selection on four scripted tasks over committed repository files. Use `--task legacy` for the original five calls or `--repeat 3` to rotate the order. The harness uses isolated profiles, an offline scripted provider and the OMP tokenizer. It does not open real session histories or measure provider billing or unscripted task success.
 
 On OMP 19.8.2 the four-task run covered 16 primary calls and 31 evidence checks per mode. Native/fixed/lexical costs including one-time guidance, extra calls and tool text were 7,374/9,453/8,042 estimated o200k tokens. Every mode ultimately retained all evidence; fixed needed seven recovery reads and lexical two, including a deliberate recovery test. The original task alone improved from 3,006 to 2,827 lexical tokens after reducing the prompt, marker and path lengths. This was not a net win across short independent sessions. Keep the local shaper opt-in.
 
@@ -80,7 +80,7 @@ Rows contain tool text, relative path, selected arguments, intent and pseudonymo
 ## Upstream reference
 
 The review used omp 19.8.x sources on `github.com/can1357/oh-my-pi` (main branch) and the
-published docs at `omp.sh/docs`. Local install: `C:\Users\local\AppData\Local\Tern\omp\bin\omp.exe`, version 19.8.2.
+published docs at `omp.sh/docs`. Tested with OMP 19.8.2.
 
 ## The one-paragraph version
 

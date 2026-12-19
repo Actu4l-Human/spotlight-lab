@@ -1,6 +1,6 @@
 # Distillation results: request-level holdout
 
-The bundled `data.jsonl` contains 12,000 item rows in 1,500 complete, eight-item requests with scores labeled `whiskers-1.0.0`. The corrected evaluation shuffles sorted request IDs with seed 0 and holds out 15%: 1,275 training requests (10,200 rows), 225 held-out requests (1,800 rows). No request contributes rows to both partitions.
+The locally generated `data.jsonl` contains 12,000 item rows in 1,500 complete, eight-item requests with scores labeled `whiskers-1.0.0`. The corrected evaluation shuffles sorted request IDs with seed 0 and holds out 15%: 1,275 training requests (10,200 rows), 225 held-out requests (1,800 rows). No request contributes rows to both partitions.
 
 ## Offline ridge run
 
@@ -14,13 +14,13 @@ Measured with Python 3.13.17 on `data.jsonl` using five epochs, learning rate `0
 
 All scorers use exactly the same complete held-out requests. Each request contributes equally. Spearman uses average ranks for ties and counts constant rankings as zero. Top-1 compares the earliest maximum-scoring item in each ranking, in request order.
 
-Earlier figures are not directly comparable. The old `train.py` shuffled individual rows, despite the write-up describing a request split; the test metric could rank fragments of requests whose other items were in training. The old trainer also updated with an extra feature-weight factor and omitted structural weights at prediction time because it looked them up by a different index than it exported. The earlier unseen-text and hyperparameter conclusions are not established by this run. The bundled `model.json` is unchanged and was not used for the table.
+Earlier figures are not directly comparable. The old `train.py` shuffled individual rows, despite the write-up describing a request split; the test metric could rank fragments of requests whose other items were in training. The old trainer also updated with an extra feature-weight factor and omitted structural weights at prediction time because it looked them up by a different index than it exported. The earlier unseen-text and hyperparameter conclusions are not established by this run. The local `model.json` is unchanged and was not used for the table.
 
 ## Limits
 
 - Held-out **requests** are not held-out **content**. The data draws from 42 distinct items and six probes. All 249 distinct `(item, probe)` pairs in holdout also occur in training (252 in training); only 56.3% of items in a held-out request are distinct on average. This measures agreement on new combinations of familiar material, not generalization to unseen text, probes, or real tool output.
 - Whiskers scores are teacher labels, not relevance judgments. Agreement can reflect position effects or other teacher preferences; it does not establish fewer re-reads, better task outcomes, or acceptable tool-call latency.
-- The new cross-encoder was exercised offline with tiny synthetic pairwise and pointwise runs, including save and reload; no corpus-scale cross-encoder quality or speed numbers are reported. Existing `.pt` files predate tokenizer metadata and used a process-salted Python hash that could also map text to padding token 0. Their original token mapping cannot be recovered from the checkpoints; train a new checkpoint to use the versioned loader.
+- The new cross-encoder was exercised offline with tiny synthetic pairwise and pointwise runs, including save and reload; no corpus-scale cross-encoder quality or speed numbers are reported. Earlier local `.pt` files predate tokenizer metadata and used a process-salted Python hash that could also map text to padding token 0. Their original token mapping cannot be recovered from the checkpoints; train a new checkpoint to use the versioned loader.
 
 ## Reproduce offline
 
