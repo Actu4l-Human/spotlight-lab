@@ -4,7 +4,7 @@ The installed plugin observes main-agent and subagent tool calls without changin
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.5.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.5.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains this README, `NOTICE`, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder

@@ -2,8 +2,9 @@
   "name": "omp-spotlight-recorder",
   "version": "1.5.1",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "description": "Opt-in local or remote observer for OMP Spotlight tool traces",
   "omp": { "extensions": ["./spotlight-train.ts"] },
-  "files": ["spotlight-train.ts", "spotlight-collector.ts", "README.md"]
+  "files": ["spotlight-train.ts", "spotlight-collector.ts", "README.md", "NOTICE"]
 }

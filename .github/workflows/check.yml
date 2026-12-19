@@ -1,0 +1,38 @@
+name: Offline checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts
+      - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+      - run: python -m pip install numpy==2.5.5
+      - run: bun ./node_modules/typescript/bin/tsc --noEmit --strict --target es2022 --module preserve --types node spotlight/extension/*.ts spotlight/model/replay.ts
+      - run: bun test ./spotlight/extension/
+      - run: python -B -m unittest discover -s spotlight/model -p 'test_*.py'
+      - name: Build recorder on matching version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(jq -r .version spotlight/extension/package.json)
+          test "$GITHUB_REF_NAME" = "v$version"
+          file="omp-spotlight-recorder-$version.tgz"
+          tar -czf "$file" -C spotlight/extension package.json spotlight-train.ts spotlight-collector.ts README.md NOTICE
+          sha256sum "$file" > "$file.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: recorder
+          path: omp-spotlight-recorder-*.tgz*
+          if-no-files-found: error
