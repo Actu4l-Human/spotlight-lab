@@ -53,7 +53,7 @@ interface Settings {
 	storage: { dir?: string; maxBytes: number; maxAgeMs: number };
 }
 function settings(): Settings | undefined {
-	if (process.env.SPOTLIGHT_EXT !== "1" || process.env.SPOTLIGHT_TRAIN === "spotlight" ||
+	if (process.env.SPOTLIGHT_EXT !== "1" || ["spotlight", "full"].includes(process.env.SPOTLIGHT_TRAIN ?? "") ||
 		/^(1|true|yes|on)$/i.test(process.env.PI_SPOTLIGHT_EXPERIMENT ?? "")) return;
 	const parsed: unknown = JSON.parse(process.env.SPOTLIGHT_EXT_CONFIG ?? "{}");
 	const config = fields(parsed);

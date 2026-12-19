@@ -222,8 +222,9 @@ function observationUrl(value: string, token: string): URL | undefined {
 }
 
 export default function spotlightTrain(pi: ExtensionAPI): void {
+	const full = process.env.SPOTLIGHT_TRAIN === "full";
 	const traceMode = process.env.SPOTLIGHT_TRAIN === "spotlight";
-	if (!traceMode && process.env.SPOTLIGHT_TRAIN !== "1") return;
+	if (!full && !traceMode && process.env.SPOTLIGHT_TRAIN !== "1") return;
 	const includeText = !traceMode || process.env.SPOTLIGHT_TRAIN_TEXT === "1";
 	const destination = process.env.SPOTLIGHT_TRAIN_URL;
 	const token = destination === undefined ? "" : process.env.SPOTLIGHT_COLLECTOR_TOKEN ?? "";
@@ -241,6 +242,17 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 	let stopped = false;
 	let uploads = Promise.resolve();
 	let queued = 0;
+	let queuedBytes = 0;
+	let dropped = 0;
+
+	function drop(ctx: ExtensionContext, reason: string) {
+		dropped++;
+		// A busy or unavailable collector should not flood the agent UI.
+		if (dropped !== 1 && dropped % 100 !== 0) return;
+		const message = `Spotlight: ${dropped} event(s) dropped (${reason}); recording continues.`;
+		if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		else console.warn(message);
+	}
 
 	const stop = (ctx: ExtensionContext, warning?: string) => {
 		if (stopped) return;
@@ -258,38 +270,44 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		else console.warn(message);
 	};
 
-	function deliver(ctx: ExtensionContext, row: string) {
-		if (!remote || row.includes(token)) {
-			stop(ctx, "invalid remote configuration or unsafe row");
-			return;
-		}
-		if (queued >= 32) {
-			stop(ctx, "remote queue full; unsent observations dropped");
-			return;
+	function deliver(ctx: ExtensionContext, row: string, bytes: number) {
+		if (!remote) return stop(ctx, "invalid remote configuration");
+		if (row.includes(token)) return full ? drop(ctx, "unsafe row") : stop(ctx, "unsafe row");
+		if (full) {
+			if (queued >= 256 || queuedBytes + bytes > 32 * 1024 * 1024) return drop(ctx, "remote queue full");
+		} else if (queued >= 32) {
+			return stop(ctx, "remote queue full; unsent observations dropped");
 		}
 		queued++;
+		queuedBytes += bytes;
 		uploads = uploads.then(async () => {
 			if (stopped) return;
+			// Start the deadline on dispatch, not while waiting behind another upload.
+			const timeout = full ? 3000 + Math.ceil(bytes / 1024) * 2 : 3000;
 			const response = await fetch(remote, {
-				method: "POST", redirect: "error", signal: AbortSignal.timeout(3000), body: row,
+				method: "POST", redirect: "error", signal: AbortSignal.timeout(timeout), body: row,
 				headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
 			});
 			await response.body?.cancel();
 			if (response.status !== 204) throw Error("Observation rejected");
-		}).catch(() => stop(ctx, "remote delivery failed; check network access, certificate trust and collector token"))
-			.finally(() => { queued--; });
+		}).catch(() => full ? drop(ctx, "remote delivery failed") : stop(ctx, "remote delivery failed; check network access, certificate trust and collector token"))
+			.finally(() => { queued--; queuedBytes -= bytes; });
 	}
 
 	function append(ctx: ExtensionContext, data: object) {
 		const row = JSON.stringify(data) + "\n";
 		const bytes = Buffer.byteLength(row);
-		if (written + bytes > MAX_FILE_BYTES) {
+		if (full && bytes > MAX_FILE_BYTES) {
+			drop(ctx, "event over 16 MiB");
+			return;
+		}
+		if (!full && written + bytes > MAX_FILE_BYTES) {
 			stop(ctx, "capture reached its 16 MiB limit");
 			return;
 		}
 		try {
 			if (destination !== undefined) {
-				deliver(ctx, row);
+				deliver(ctx, row, bytes);
 				written += bytes;
 				return;
 			}
@@ -305,10 +323,27 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		}
 	}
 
+	if (full) {
+		// Preserve each stage independently: advisor events need not have a matching execution_end.
+		for (const type of ["tool_execution_start", "tool_result", "tool_execution_end"] as const) {
+			pi.on(type, (value, ctx) => {
+				if (stopped) return;
+				const event = record(value);
+				if (!event || !id(event.toolCallId) || !id(event.toolName)) return;
+				try {
+					append(ctx, { version: 2, at: Date.now(), sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent, event });
+				} catch { console.warn("Spotlight: non-serializable event skipped"); }
+			});
+		}
+		pi.on("agent_end", () => uploads);
+		pi.on("session_shutdown", async (_event, ctx) => { await uploads; stop(ctx); });
+		return;
+	}
+
 	// OMP strips the traced `i` out of execution args before tool_call; execution_start exposes it separately.
 	if (includeText) pi.on("tool_execution_start", (value, ctx) => {
 		const event = record(value);
-		if (stopped || ctx.agent.kind !== "main" || event?.type !== "tool_execution_start" || !id(event.toolCallId)) return;
+		if (stopped || event?.type !== "tool_execution_start" || !id(event.toolCallId)) return;
 		const session = ctx.sessionManager.getSessionId();
 		if (!id(session)) return;
 		const call = pseudonym("call", session, event.toolCallId);
@@ -326,7 +361,7 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 
 	pi.on("tool_execution_end", (value, ctx) => {
 		const event = record(value);
-		if (stopped || ctx.agent.kind !== "main" || event?.type !== "tool_execution_end" || !id(event.toolCallId)) return;
+		if (stopped || event?.type !== "tool_execution_end" || !id(event.toolCallId)) return;
 		const session = ctx.sessionManager.getSessionId();
 		if (!id(session)) return;
 		const callId = pseudonym("call", session, event.toolCallId);
@@ -339,7 +374,7 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		const failed = event.isError !== false || result?.isError === true;
 		const tool = event.toolName;
 		append(ctx, {
-			version: 1, at: Date.now(), callId, sessionId: pseudonym("session", session),
+			version: 1, at: Date.now(), agentKind: ctx.agent.kind, callId, sessionId: pseudonym("session", session),
 			tool: PUBLIC_TOOLS.includes(tool) ? tool : "other",
 			...(failed ? { status: "error" } : traceSummary(tool, result?.details)),
 			observation: !failed && observed?.tool === tool ? observed : undefined,
@@ -347,14 +382,12 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 	});
 	for (const event of ["turn_end", "agent_end", "session_start", "session_clear", "session_switch", "session_branch"] as const) {
 		pi.on(event, (_event, ctx) => {
-			if (ctx.agent.kind !== "main") return;
 			pending.clear();
 			observations.clear();
 			if (event === "agent_end" && queued) return uploads;
 		});
 	}
 	pi.on("session_shutdown", async (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
 		if (queued) await uploads;
 		stop(ctx);
 	});
@@ -362,7 +395,7 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 	if (!includeText) return;
 	pi.on("tool_result", (value, ctx) => {
 		const result = record(value);
-		if (stopped || ctx.agent.kind !== "main" || result?.type !== "tool_result" || !id(result.toolCallId)) return;
+		if (stopped || result?.type !== "tool_result" || !id(result.toolCallId)) return;
 		const session = ctx.sessionManager.getSessionId();
 		if (!id(session)) return;
 		const callId = pseudonym("call", session, result.toolCallId);

@@ -42,7 +42,8 @@ function fixture(enabled = true, defaultOut = false) {
 		out,
 		warnings,
 		setSession(id: string) { session = id; },
-		load(mode?: "spotlight", includeText = false, url?: string, token?: string) {
+		asSub() { Object.assign(ctx.agent, { kind: "sub", id: "0-Explore", name: "explore", parentId: "Main" }); },
+		load(mode?: "spotlight" | "full", includeText = false, url?: string, token?: string) {
 			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined,
 				SPOTLIGHT_TRAIN_URL: url, SPOTLIGHT_COLLECTOR_TOKEN: token };
 			const previous = Object.keys(config).map(key => [key, process.env[key]] as const);
@@ -86,6 +87,37 @@ function fixture(enabled = true, defaultOut = false) {
 
 const testToken = "synthetic-observer-fixture-only-0001";
 
+test("full captures preserve original and completed events including subagent identity and errors", () => {
+	const f = fixture();
+	try {
+		f.load("full");
+		f.start("main request");
+		f.asSub();
+		f.setSession("child-session");
+		f.start("Inspect /project/code", { toolName: "custom_tool" });
+		const content = [{ type: "text", text: "x".repeat(150000) }];
+		f.result({ toolName: "custom_tool", content });
+		f.emit("tool_execution_end", { toolName: "custom_tool", toolCallId: "call-original", result: { content: [], details: { spotlight: { request: { said: "context" } } } }, isError: true });
+		const rows = f.rows();
+		assert.deepEqual(rows.map(r => r.agent.kind), ["main", "sub", "sub", "sub"]);
+		assert.equal(rows[1].event.intent, "Inspect /project/code");
+		assert.equal(rows[1].agent.parentId, "Main");
+		assert.equal(rows[1].sessionId, "child-session");
+		assert.deepEqual(rows[2].event.content, content);
+		assert.equal(rows[3].event.result.details.spotlight.request.said, "context");
+		assert.equal(rows[3].event.isError, true);
+	} finally { f.close(); }
+});
+
+test("standard trace mode includes subagent outcomes", () => {
+	const f = fixture();
+	try {
+		f.load("spotlight"); f.asSub();
+		f.emit("tool_execution_end", { toolCallId: "sub-call", toolName: "grep", result: {}, isError: false });
+		assert.equal(f.rows()[0].agentKind, "sub");
+	} finally { f.close(); }
+});
+
 test("invalid remote configuration fails closed instead of writing local copies", async () => {
 	for (const [url, token] of [
 		["", testToken], ["http://example.org/v1/observations", testToken], ["file:///v1/observations", testToken],
@@ -102,6 +134,33 @@ test("invalid remote configuration fails closed instead of writing local copies"
 			assert.ok(!f.warnings.join().includes(testToken));
 		} finally { f.close(); }
 	}
+});
+
+test("full delivery drains a burst, skips rejected rows and accepts new calls after overflow", async () => {
+	const f = fixture();
+	const accepted: string[] = [];
+	const server = createServer(async (req, res) => {
+		let data = "";
+		for await (const part of req) data += part;
+		const id = JSON.parse(data).event.toolCallId;
+		const status = id === "5" ? 413 : id === "6" ? 400 : 204;
+		if (status === 204) accepted.push(id);
+		res.writeHead(status).end();
+	});
+	server.listen(0, "127.0.0.1");
+	try {
+		await once(server, "listening");
+		const address = server.address();
+		assert.ok(address && typeof address === "object");
+		f.load("full", false, `http://127.0.0.1:${address.port}/v1/observations`, testToken);
+		const send = (id: string) => f.emit("tool_result", { toolName: "read", toolCallId: id });
+		for (let i = 0; i < 260; i++) send(String(i));
+		await f.emit("agent_end");
+		send("later");
+		await f.emit("session_shutdown");
+		assert.deepEqual(accepted, [...Array.from({length: 256}, (_, i) => String(i)).filter(id => !["5", "6"].includes(id)), "later"]);
+		assert.ok(f.warnings.some(message => message.includes("dropped")));
+	} finally { server.close(); f.close(); }
 });
 
 test("remote observations drain in order, with no redirect, retries or disk fallback on failure", async () => {

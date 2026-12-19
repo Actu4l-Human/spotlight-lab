@@ -222,6 +222,12 @@ test("a locally installed recorder is opt-in, private and passive with local or 
 	assert.equal(received.length, 2);
 	assert.equal(received[1].tool, "read");
 	assert.ok(received[1].spotlight.inTokens > 0);
+	await turn("remote-full", { ...remoteEnv, SPOTLIGHT_TRAIN: "full" });
+	const events = readFileSync(observationsFile, "utf8").trim().split("\n").slice(2).map(line => JSON.parse(line));
+	assert.deepEqual(events.map(row => row.event.type), ["tool_execution_start", "tool_result", "tool_execution_end"]);
+	assert.ok(events.every(row => row.version === 2 && row.agent.kind === "main"));
+	assert.ok(events[1].event.content[0].text.includes(textMarker));
+	assert.deepEqual(events[1].event.content, events[2].event.result.content);
 	assert.ok(!attemptedUpstream);
 
 	const lan = testTLS(root);

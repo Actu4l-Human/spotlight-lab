@@ -36,6 +36,9 @@ test("observations are authenticated, separate from scores and never relayed to 
 	assert.equal(calls(), 0);
 	assert.equal(readFileSync(file, "utf8"), "");
 	assert.deepEqual(readFileSync(observations, "utf8").trim().split("\n").map(s => JSON.parse(s)), [row, text]);
+	const full = { version: 2, at: 42, sessionId: "actual-session", agent: { kind: "sub", id: "sub-id" }, event: { type: "tool_result", toolName: "custom", toolCallId: "raw-call", content: [{ text: "y".repeat(160000) }] } };
+	assert.equal((await fetch(url, post(full))).status, 204);
+	assert.deepEqual(JSON.parse(readFileSync(observations, "utf8").trim().split("\n").at(-1)!), full);
 });
 
 test("invalid or overlarge payloads, unknown fields and a reflected observer token cannot pollute the dataset", async t => {
@@ -43,7 +46,7 @@ test("invalid or overlarge payloads, unknown fields and a reflected observer tok
 	for (const bad of [{}, [], { ...row, status: "arbitrary" }, { ...row, arbitrary: true }, { ...row, callId: "foo" }, { ...row, version: 2 }, { ...row, tool: token }, { ...row, spotlight: { request: { task: "private" } } }]) {
 		assert.equal((await fetch(url, post(bad))).status, 400);
 	}
-	assert.equal((await fetch(url, post({ ...row, huge: "x".repeat(200000) }))).status, 413);
+	assert.equal((await fetch(url, post({ ...row, huge: "x".repeat(200000) }))).status, 400);
 	assert.equal(readFileSync(observations, "utf8"), "");
 	assert.equal(calls(), 0);
 });

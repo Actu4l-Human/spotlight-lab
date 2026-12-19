@@ -77,8 +77,8 @@ function sample(bytes: Uint8Array, encoding: string | null, response: Uint8Array
 }
 
 // A separate, authenticated sink for recorder JSONL. This route never calls Stencil.
-const MAX_ROW = 128 * 1024;
-const metadataKeys = ["version", "at", "callId", "sessionId", "tool", "status", "spotlight", "observation"];
+const MAX_ROW = 16 * 1024 * 1024;
+const metadataKeys = ["version", "at", "callId", "sessionId", "tool", "status", "spotlight", "observation", "agentKind"];
 const observationKeys = ["tool", "intent", "source", "args", "text", "lines"];
 const traceKeys = ["steps", "holdout", "scoreFree", "model", "thinking", "inChars", "outChars", "plainChars", "inTokens", "outTokens", "plainTokens", "savedTokens", "cappedTokens", "lines", "start", "heat", "why"];
 
@@ -95,6 +95,13 @@ function validText(value: unknown) {
 }
 
 function validRow(value: unknown) {
+	if (onlyFields(value, ["version", "at", "sessionId", "agent", "event"]) && value.version === 2) {
+		const { agent, event } = value;
+		if (!agent || typeof agent !== "object" || !("kind" in agent) || !event || typeof event !== "object") return false;
+		return (agent.kind === "main" || agent.kind === "sub") && Number.isSafeInteger(value.at) && typeof value.sessionId === "string" &&
+			"type" in event && typeof event.type === "string" && ["tool_execution_start", "tool_result", "tool_execution_end"].includes(event.type) &&
+			"toolName" in event && typeof event.toolName === "string" && "toolCallId" in event && typeof event.toolCallId === "string";
+	}
 	const meta = onlyFields(value, metadataKeys);
 	if (!meta && !onlyFields(value, [...observationKeys, "at", "callId", "sessionId"])) return false;
 	const { at, callId, sessionId, ...rest } = value;
@@ -102,6 +109,7 @@ function validRow(value: unknown) {
 		typeof sessionId !== "string" || !/^[a-f0-9]{32}$/.test(sessionId)) return false;
 	if (!meta) return validText(rest);
 	const { version, tool, status, spotlight, observation } = rest;
+	if (rest.agentKind !== undefined && rest.agentKind !== "main" && rest.agentKind !== "sub") return false;
 	if (version !== 1 || typeof tool !== "string" || !/^[a-z_]{1,32}$/.test(tool) || typeof status !== "string" ||
 		!["error", "untraced", "ranked", "score-free", "traced"].includes(status)) return false;
 	if (observation !== undefined && !validText(observation)) return false;
@@ -199,7 +207,7 @@ export function startCollector({ file, port = 8787, lan, includeState = false, o
 			const data = sample(body, headers.get("content-encoding"), bytes, includeState);
 			if (data) {
 				const session = headers.get("x-session-id");
-				const sessionId = session ? createHmac("sha256", salt).update(session).digest("hex").slice(0, 32) : null;
+				const sessionId = includeState ? session : session ? createHmac("sha256", salt).update(session).digest("hex").slice(0, 32) : null;
 				const line = JSON.stringify({ timestamp: new Date().toISOString(), sessionId, requestId: outgoing.get("x-request-id"), ms, ...data }) + "\n";
 				if (!line.includes(auth.slice(7)) && (!observer || !line.includes(observer.token))) scores.append(line);
 			}

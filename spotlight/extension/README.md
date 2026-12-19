@@ -1,18 +1,22 @@
 # OMP Spotlight recorder
 
-The installed plugin observes completed main-agent tool calls without changing prompts or results. It writes locally unless you explicitly configure [remote delivery](#remote-omp-local-collector). The separate [forwarding process](#collect-ranking-pairs) can also capture floating-point ranking scores. Neither component enables Whiskers or grants access.
+The installed plugin observes main-agent and subagent tool calls without changing prompts or results. It writes locally unless you explicitly configure [remote delivery](#remote-omp-local-collector). The separate [forwarding process](#collect-ranking-pairs) can also capture floating-point ranking scores. Neither component enables Whiskers or grants access.
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.3.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.4.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder
-tar -xzf omp-spotlight-recorder-1.3.0.tgz -C omp-spotlight-recorder
+tar -xzf omp-spotlight-recorder-1.4.1.tgz -C omp-spotlight-recorder
 omp install ./omp-spotlight-recorder
 ```
 
 The local install links the directory: keep it in place. Restart OMP. Alternatively skip `omp install` and add `-e ./omp-spotlight-recorder/spotlight-train.ts` to each invocation. Choose one method, not both. Do not install the whole source checkout into an extension discovery directory.
+
+## Full training capture (1.4+)
+
+Upgrade the receiver first, then set `SPOTLIGHT_TRAIN=full` instead of `spotlight` on the remote host. This includes subagents and writes the JSON-serializable OMP `tool_execution_start`, `tool_result` and `tool_execution_end` events separately, including failures, original identifiers, arguments, intent, content and details as exposed by each hook. Group version 2 rows by `sessionId`, `agent.id` and `event.toolCallId`; count end events, not rows. Some advisor calls expose only `tool_result`. Host-side filtering and prior shaping cannot be reversed. The 16 MiB limit is per event in full mode, not per file. Monitor disk space. Authentication headers are never recorded, but tool events may themselves contain secrets. Use only for authorized work. The collector's state-enabled mode now keeps the original ranking session ID when provided. Session IDs alone cannot identify a particular ranking request.
 
 ## Remote OMP, local collector
 
@@ -50,7 +54,7 @@ STENCIL_SPOTLIGHT_URL=https://192.168.1.20:8787/v1/spotlight omp
 
 **Two independent routes:** `SPOTLIGHT_TRAIN_URL` sends observer rows with the collector token instead of writing remotely. `STENCIL_SPOTLIGHT_URL` sends the OMP client's Stencil bearer and raw ranking inputs to the trusted workstation, which forwards them to Stencil Cloud. Use only if authorized to retain those inputs for training. For metadata only, omit `STENCIL_SPOTLIGHT_URL` and leave `SPOTLIGHT_TRAIN_TEXT` unset. For scores only, you need only the ranking override and certificate trust, not the plugin or observer token.
 
-Check the local `spotlight-train-*.jsonl` and `spotlight-scores-*.jsonl` files; not every tool is ranked. Delivery is ordered and best effort (32 pending rows, three-second timeout per request, 16 MiB per recorder load). The plugin waits for sends at agent end/shutdown. Invalid configuration, a full queue or delivery failure stops recording with a warning, without retries, redirects or local fallback. Exit OMP before stopping the collector. Do not persist URL overrides in profiles.
+Check the local `spotlight-train-*.jsonl` and `spotlight-scores-*.jsonl` files; not every tool is ranked. Delivery is ordered and best effort. Full mode queues up to 256 rows or 32 MiB per recorder, and allows three seconds plus two milliseconds per KiB from dispatch. Overflow drops the incoming row; rejection or timeout drops just that request. Warnings report the first and every hundredth drop. Other modes keep their 32-row queue, three-second timeout and stop-on-failure behavior. Invalid configuration stops all modes. No retries, redirects or local fallback. The plugin drains pending sends at agent end/shutdown. Exit OMP before stopping the collector. Do not persist URL overrides in profiles.
 
 ## Collect ranking pairs
 
