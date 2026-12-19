@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { inputFile, inputIntent, readId } from "./fixtures/omp-recorder-provider";
 import { startCollector } from "./spotlight-collector";
+import { testTLS } from "./fixtures/test-tls";
 
 const exec = promisify(execFile);
 
@@ -77,10 +78,12 @@ test("a locally installed recorder is opt-in, private and passive with local or 
 	};
 	async function run(args: string[], step: string, vars = env): Promise<string> {
 		try {
-			const { stdout } = await exec("omp", args, {
+			const run = exec("omp", args, {
 				cwd, env: vars, encoding: "utf8", timeout: 6_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
 			});
-			return stdout;
+			// OMP also reads piped stdin when the prompt was supplied via argv.
+			run.child.stdin?.end();
+			return (await run).stdout;
 		} catch (error) {
 			if (!(error instanceof Error) || !("code" in error) || error.code === "ENOENT" ||
 				!("stderr" in error) || !("stdout" in error)) throw error;
@@ -185,11 +188,11 @@ test("a locally installed recorder is opt-in, private and passive with local or 
 		remote.pipe(local).pipe(remote);
 	});
 	await once(relay.listen(0, loopback), "listening");
-	closeRelay = () => {
-		const { promise, resolve, reject } = Promise.withResolvers<void>();
+	closeRelay = async () => {
+		const closed = once(relay, "close");
 		for (const socket of sockets) socket.destroy();
-		relay.close(error => error ? reject(error) : resolve());
-		return promise;
+		relay.close();
+		await closed;
 	};
 	const address = relay.address();
 	assert.ok(address && typeof address !== "string");
@@ -212,4 +215,28 @@ test("a locally installed recorder is opt-in, private and passive with local or 
 	assertPrivateCapture(observed, token);
 	const observations: Record<string, unknown>[] = observed.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
 	assert.deepEqual(observations.map(({ tool, status }) => ({ tool, status })), [{ tool: "read", status: "untraced" }]);
+	await turn("remote-upstream", { ...remoteEnv, ...enabledEnv, PI_SPOTLIGHT_EXPERIMENT: "1" });
+	const updated = readFileSync(observationsFile, "utf8");
+	assertPrivateCapture(updated, token);
+	const received = updated.trim().split("\n").map(line => JSON.parse(line));
+	assert.equal(received.length, 2);
+	assert.equal(received[1].tool, "read");
+	assert.ok(received[1].spotlight.inTokens > 0);
+	assert.ok(!attemptedUpstream);
+
+	const lan = testTLS(root);
+	if (!lan) return t.diagnostic("OpenSSL unavailable; HTTPS observer not exercised");
+	const tlsFile = join(root, "tls-observations.jsonl");
+	const tls = startCollector({ port: 0, lan, file: join(root, "tls-scores.jsonl"), observer: { token, file: tlsFile },
+		transport: async () => { attemptedUpstream = true; throw Error("Unexpected ranking request"); } });
+	try {
+		const opts = { ...remoteEnv, ...enabledEnv, SPOTLIGHT_TRAIN_URL: new URL("/v1/observations", tls.url).href };
+		assert.equal(await turn("untrusted", opts), baseline);
+		assert.equal(readFileSync(tlsFile, "utf8"), "", "Untrusted certificate was accepted");
+		assert.equal(await turn("trusted", { ...opts, NODE_EXTRA_CA_CERTS: lan.cert }), baseline);
+		const capture = readFileSync(tlsFile, "utf8");
+		assertPrivateCapture(capture, token);
+		assert.equal(JSON.parse(capture).tool, "read");
+		assert.ok(!attemptedUpstream);
+	} finally { await tls.close(); }
 });

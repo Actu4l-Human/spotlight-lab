@@ -1,4 +1,4 @@
-/** Opt-in local training capture for OMP 19.8.2. It never changes or uploads a tool result. */
+/** Opt-in observation for OMP 19.8.2. Local by default; remote delivery requires explicit URL and key. */
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { closeSync, ftruncateSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
@@ -213,10 +213,21 @@ function traceSummary(tool: string, details: unknown) {
 	};
 }
 
+// The plain HTTP form is only for a loopback SSH forward. Never redirect the bearer or payload.
+function observationUrl(value: string, token: string): URL | undefined {
+	if (!/^[A-Za-z0-9_-]{32,128}$/.test(token) || !URL.canParse(value)) return;
+	const url = new URL(value);
+	if (url.username || url.password || url.search || url.hash || url.pathname !== "/v1/observations") return;
+	if (url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1" && url.port)) return url;
+}
+
 export default function spotlightTrain(pi: ExtensionAPI): void {
 	const traceMode = process.env.SPOTLIGHT_TRAIN === "spotlight";
 	if (!traceMode && process.env.SPOTLIGHT_TRAIN !== "1") return;
 	const includeText = !traceMode || process.env.SPOTLIGHT_TRAIN_TEXT === "1";
+	const destination = process.env.SPOTLIGHT_TRAIN_URL;
+	const token = destination === undefined ? "" : process.env.SPOTLIGHT_COLLECTOR_TOKEN ?? "";
+	const remote = destination === undefined ? undefined : observationUrl(destination, token);
 	const configuredOut = process.env.SPOTLIGHT_TRAIN_OUT;
 	const path = configuredOut ?? join(homedir(), ".omp", "spotlight-training", `spotlight-train-${randomUUID()}.jsonl`);
 	const configuredMin = Number(process.env.SPOTLIGHT_TRAIN_MIN ?? 400);
@@ -228,6 +239,8 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 	let fd: number | undefined;
 	let written = 0;
 	let stopped = false;
+	let uploads = Promise.resolve();
+	let queued = 0;
 
 	const stop = (ctx: ExtensionContext, warning?: string) => {
 		if (stopped) return;
@@ -245,6 +258,28 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 		else console.warn(message);
 	};
 
+	function deliver(ctx: ExtensionContext, row: string) {
+		if (!remote || row.includes(token)) {
+			stop(ctx, "invalid remote configuration or unsafe row");
+			return;
+		}
+		if (queued >= 32) {
+			stop(ctx, "remote queue full; unsent observations dropped");
+			return;
+		}
+		queued++;
+		uploads = uploads.then(async () => {
+			if (stopped) return;
+			const response = await fetch(remote, {
+				method: "POST", redirect: "error", signal: AbortSignal.timeout(3000), body: row,
+				headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+			});
+			await response.body?.cancel();
+			if (response.status !== 204) throw Error("Observation rejected");
+		}).catch(() => stop(ctx, "remote delivery failed; check network access, certificate trust and collector token"))
+			.finally(() => { queued--; });
+	}
+
 	function append(ctx: ExtensionContext, data: object) {
 		const row = JSON.stringify(data) + "\n";
 		const bytes = Buffer.byteLength(row);
@@ -253,6 +288,11 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 			return;
 		}
 		try {
+			if (destination !== undefined) {
+				deliver(ctx, row);
+				written += bytes;
+				return;
+			}
 			fd ??= openCapture(path, ctx.cwd, configuredOut === undefined);
 			if (writeSync(fd, row) !== bytes) throw new Error("Incomplete capture write");
 			written += bytes;
@@ -310,9 +350,14 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 			if (ctx.agent.kind !== "main") return;
 			pending.clear();
 			observations.clear();
+			if (event === "agent_end" && queued) return uploads;
 		});
 	}
-	pi.on("session_shutdown", (_event, ctx) => { if (ctx.agent.kind === "main") stop(ctx); });
+	pi.on("session_shutdown", async (_event, ctx) => {
+		if (ctx.agent.kind !== "main") return;
+		if (queued) await uploads;
+		stop(ctx);
+	});
 
 	if (!includeText) return;
 	pi.on("tool_result", (value, ctx) => {

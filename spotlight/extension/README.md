@@ -1,18 +1,56 @@
 # OMP Spotlight recorder
 
-The installed plugin is a **passive observer**, not the local shaper. It records completed main-agent tool calls and the Spotlight evidence OMP exposes. It adds no model prompt, tool calls or network client. For floating-point scores, the package also ships a separate [opt-in forwarding process](#collect-ranking-pairs). Neither component enables Whiskers or grants access.
+The installed plugin observes completed main-agent tool calls without changing prompts or results. It writes locally unless you explicitly configure [remote delivery](#remote-omp-local-collector). The separate [forwarding process](#collect-ranking-pairs) can also capture floating-point ranking scores. Neither component enables Whiskers or grants access.
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.1.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.3.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder
-tar -xzf omp-spotlight-recorder-1.1.0.tgz -C omp-spotlight-recorder
+tar -xzf omp-spotlight-recorder-1.3.0.tgz -C omp-spotlight-recorder
 omp install ./omp-spotlight-recorder
 ```
 
 The local install links the directory: keep it in place. Restart OMP. Alternatively skip `omp install` and add `-e ./omp-spotlight-recorder/spotlight-train.ts` to each invocation. Choose one method, not both. Do not install the whole source checkout into an extension discovery directory.
+
+## Remote OMP, local collector
+
+Connect directly over HTTPS on a trusted private LAN. No tunnel, reverse proxy or separate remote Bun installation is required. Install the plugin remotely; keep `spotlight-collector.ts` on the workstation. Replace example addresses `192.168.1.20` (collector) and `192.168.1.30` (remote OMP host) with your actual stable private IPv4 addresses. Only permit inbound TCP 8787 from that client on your private network. Do not port-forward it to the Internet.
+
+Use a trusted PEM certificate with the **collector IP in the subject alternative name** and its matching private key. For a temporary dedicated self-signed certificate, in a private directory outside any checkout:
+
+```sh
+printf '[req]\ndistinguished_name=dn\n[dn]\n' > collector.cnf
+openssl req -config collector.cnf -x509 -newkey rsa:3072 -nodes -days 90 -subj "/CN=Spotlight" -addext "subjectAltName=IP:192.168.1.20" -keyout collector.key -out collector.crt
+```
+
+Keep the private key only on the collector, readable only by your account. Transfer only the public `collector.crt` to the remote host through a trusted channel and verify its fingerprint. For a private CA use its CA certificate on the remote host instead. Never disable TLS verification. Provision the same random **independent** `SPOTLIGHT_COLLECTOR_TOKEN` (e.g. 64 random hex characters from a password manager) to both processes. Never reuse a Stencil key. Avoid putting secrets in shell history or project files; child processes may inherit environment variables.
+
+Local PowerShell, with the token already set:
+
+```powershell
+$env:SPOTLIGHT_COLLECTOR_HOST = '192.168.1.20'
+$env:SPOTLIGHT_COLLECTOR_CLIENT = '192.168.1.30'
+$env:SPOTLIGHT_COLLECTOR_CERT = "$HOME\collector.crt"
+$env:SPOTLIGHT_COLLECTOR_KEY = "$HOME\collector.key"
+bun spotlight-collector.ts
+```
+
+Check for `Authenticated observations enabled` and `Listening on https://192.168.1.20:8787/v1/spotlight`. All four LAN values are required together. Omit all four for local-only HTTP. The collector checks the connecting socket IP for both routes, not forwarding headers.
+
+Remote POSIX shell, with the same token set:
+
+```sh
+NODE_EXTRA_CA_CERTS="$HOME/collector.crt" \
+SPOTLIGHT_TRAIN=spotlight \
+SPOTLIGHT_TRAIN_URL=https://192.168.1.20:8787/v1/observations \
+STENCIL_SPOTLIGHT_URL=https://192.168.1.20:8787/v1/spotlight omp
+```
+
+**Two independent routes:** `SPOTLIGHT_TRAIN_URL` sends observer rows with the collector token instead of writing remotely. `STENCIL_SPOTLIGHT_URL` sends the OMP client's Stencil bearer and raw ranking inputs to the trusted workstation, which forwards them to Stencil Cloud. Use only if authorized to retain those inputs for training. For metadata only, omit `STENCIL_SPOTLIGHT_URL` and leave `SPOTLIGHT_TRAIN_TEXT` unset. For scores only, you need only the ranking override and certificate trust, not the plugin or observer token.
+
+Check the local `spotlight-train-*.jsonl` and `spotlight-scores-*.jsonl` files; not every tool is ranked. Delivery is ordered and best effort (32 pending rows, three-second timeout per request, 16 MiB per recorder load). The plugin waits for sends at agent end/shutdown. Invalid configuration, a full queue or delivery failure stops recording with a warning, without retries, redirects or local fallback. Exit OMP before stopping the collector. Do not persist URL overrides in profiles.
 
 ## Collect ranking pairs
 
@@ -64,7 +102,7 @@ Use `SPOTLIGHT_TRAIN_TEXT=1` **only if approved to store source text, relative p
 
 ## Check the data before a long run
 
-Make a normal tool call. Look for a new `~/.omp/spotlight-training/spotlight-train-<uuid>.jsonl`. OMP must actually execute a tool; ordinary chat produces no rows. To choose a destination, set `SPOTLIGHT_TRAIN_OUT` to a **new absolute** `.jsonl` filename in an existing private directory outside any repository. Never reuse a filename between launches. A writer stops at 16 MiB or on a write failure. On Windows check the directory's inherited ACL; POSIX files are created owner-only. Treat all captures as sensitive, keep them local, and remove them after use. No rotation, deletion or upload happens automatically.
+Make a normal tool call. Look for a new `~/.omp/spotlight-training/spotlight-train-<uuid>.jsonl` on the destination machine. Ordinary chat produces no rows. For local-only recording, `SPOTLIGHT_TRAIN_OUT` accepts a **new absolute** `.jsonl` filename in an existing private directory outside any repository. Never reuse a filename between launches. A recorder stops at 16 MiB or on failure. On Windows check the directory's inherited ACL; POSIX files are created owner-only. Treat captures as sensitive and remove them after use.
 
 Optional local check with `jq`, replacing the filename:
 

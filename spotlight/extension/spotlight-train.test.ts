@@ -3,6 +3,8 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import spotlightTrain from "./spotlight-train";
 
 type Handler = Parameters<Parameters<typeof spotlightTrain>[0]["on"]>[1];
@@ -40,8 +42,9 @@ function fixture(enabled = true, defaultOut = false) {
 		out,
 		warnings,
 		setSession(id: string) { session = id; },
-		load(mode?: "spotlight", includeText = false) {
-			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined };
+		load(mode?: "spotlight", includeText = false, url?: string, token?: string) {
+			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined,
+				SPOTLIGHT_TRAIN_URL: url, SPOTLIGHT_COLLECTOR_TOKEN: token };
 			const previous = Object.keys(config).map(key => [key, process.env[key]] as const);
 			try {
 				for (const [key, value] of Object.entries(config)) {
@@ -80,6 +83,50 @@ function fixture(enabled = true, defaultOut = false) {
 		},
 	};
 }
+
+const testToken = "synthetic-observer-fixture-only-0001";
+
+test("invalid remote configuration fails closed instead of writing local copies", async () => {
+	for (const [url, token] of [
+		["", testToken], ["http://example.org/v1/observations", testToken], ["file:///v1/observations", testToken],
+		["https://user:password@example.org/v1/observations", testToken], ["https://example.org/v1/spotlight", testToken],
+		["https://example.org/v1/observations?key=1", testToken], ["https://example.org/v1/observations", "short"],
+	]) {
+		const f = fixture();
+		try {
+			f.load(undefined, false, url, token);
+			f.result();
+			await f.emit("session_shutdown");
+			assert.throws(() => statSync(f.out), { code: "ENOENT" });
+			assert.equal(f.warnings.length, 1);
+			assert.ok(!f.warnings.join().includes(testToken));
+		} finally { f.close(); }
+	}
+});
+
+test("remote observations drain in order, with no redirect, retries or disk fallback on failure", async () => {
+	const f = fixture();
+	const requests: string[] = [];
+	const server = createServer((req, res) => {
+		requests.push(req.url!);
+		req.resume();
+		res.writeHead(307, { Location: "/elsewhere" }).end();
+	});
+	server.listen(0, "127.0.0.1");
+	try {
+		await once(server, "listening");
+		const address = server.address();
+		assert.ok(address && typeof address === "object");
+		f.load("spotlight", false, `http://127.0.0.1:${address.port}/v1/observations`, testToken);
+		for (const id of ["first", "second"]) {
+			assert.equal(f.emit("tool_execution_end", { toolCallId: id, toolName: "grep", isError: false, result: {} }), undefined);
+		}
+		await f.emit("session_shutdown");
+		assert.deepEqual(requests, ["/v1/observations"]);
+		assert.equal(f.warnings.length, 1);
+		assert.throws(() => statSync(f.out), { code: "ENOENT" });
+	} finally { server.close(); f.close(); }
+});
 
 const upstream = {
 	tool: "read", steps: ["window"], inTokens: 1500, outTokens: 400, plainTokens: 1400, savedTokens: 1000,

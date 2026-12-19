@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { startCollector } from "./spotlight-collector";
+import { testTLS } from "./fixtures/test-tls";
 
 const exec = promisify(execFile);
 
@@ -19,7 +20,7 @@ type Ranking = {
 	state: { task: string; intent: string };
 };
 
-test("installed OMP ranks through the loopback collector and receives the upstream reply", { timeout: 15_000 }, async t => {
+for (const secure of [false, true]) test(`installed OMP ranks through the ${secure ? "HTTPS" : "HTTP"} collector`, { timeout: 20_000 }, async t => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "spotlight-collector-omp-")));
 	let closeCollector: (() => Promise<void>) | undefined;
 	t.after(async () => {
@@ -54,8 +55,10 @@ test("installed OMP ranks through the loopback collector and receives the upstre
 	const file = join(root, "rankings.jsonl");
 	const forwarded: Ranking[] = [];
 	let transportFailure: unknown;
+	const lan = secure ? testTLS(root) : undefined;
+	if (secure && !lan) return t.skip("OpenSSL unavailable");
 	const collector = startCollector({
-		file,
+		file, lan,
 		port: 0,
 		transport: (async (url, init) => {
 			try {
@@ -89,9 +92,16 @@ test("installed OMP ranks through the loopback collector and receives the upstre
 	};
 	let stdout: string;
 	try {
-		({ stdout } = await exec("omp", ["spot", input, "--query", query, "--json"], {
+		const rank = () => exec("omp", ["spot", input, "--query", query, "--json"], {
 			cwd, env, encoding: "utf8", timeout: 8_000, maxBuffer: 64 * 1024, windowsHide: true,
-		}));
+		});
+		if (lan) {
+			await assert.rejects(rank(), /certificate|self.signed|tls/i);
+			assert.equal(forwarded.length, 0);
+			assert.equal(readFileSync(file, "utf8"), "");
+			env.NODE_EXTRA_CA_CERTS = lan.cert;
+		}
+		({ stdout } = await rank());
 	} catch (error) {
 		if (transportFailure) throw transportFailure;
 		if (error instanceof Error && "code" in error && error.code === "ENOENT") return t.skip("OMP executable not found on PATH");
