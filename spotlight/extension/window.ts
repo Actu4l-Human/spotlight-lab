@@ -10,6 +10,8 @@ type WindowOptions = {
 	seen?: (line: number, text: string) => boolean;
 	lexical?: boolean;
 	singleFile?: boolean;
+	/** Pre-ranked, one-based output rows for offline selection comparisons. */
+	order?: readonly number[];
 };
 
 type WindowResult = { text: string; retained: Range[]; omitted: Range[]; clipped: number[]; collapsed: Range[] };
@@ -352,7 +354,9 @@ export function selectWindow(text: string, options: WindowOptions): WindowResult
 		}
 		attempt(lines);
 	};
-	if (lexical !== false) {
+	if (options.order) {
+		for (const line of options.order) candidate(line, true);
+	} else if (lexical !== false) {
 		for (const { line } of rankRows(rows, intent)) candidate(line, true);
 	}
 	for (let left = 1, right = rows.length; left <= right; left++, right--) {

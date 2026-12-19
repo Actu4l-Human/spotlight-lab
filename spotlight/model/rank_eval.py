@@ -68,7 +68,7 @@ def metrics(
     )
 
 
-def _normalized(item: str) -> str:
+def normalized(item: str) -> str:
     return _DIGIT_RUN.sub("0", " ".join(item.casefold().split()))
 
 
@@ -84,11 +84,11 @@ def leakage(train_items: list[str], test_items: list[str]) -> dict[str, float]:
         return dict(exact=0.0, near_duplicate=0.0)
 
     exact_items = set(train_items)
-    normalized_items = {_normalized(item) for item in exact_items}
+    normalized_items = {normalized(item) for item in exact_items}
     exact = near = 0
     for item in test_items:
         if item in exact_items:
             exact += 1
-        elif _normalized(item) in normalized_items:
+        elif normalized(item) in normalized_items:
             near += 1
     return dict(exact=exact / len(test_items), near_duplicate=near / len(test_items))
