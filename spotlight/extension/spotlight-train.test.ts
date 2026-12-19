@@ -29,6 +29,7 @@ function fixture(enabled = true, defaultOut = false) {
 	const warnings: string[] = [];
 	let session = "session-original";
 	const journal: Record<string, unknown>[] = [];
+	let parentSession: string | undefined;
 	const ctx = {
 		cwd,
 		agent: { id: "Main", name: "main", kind: "main" as const, depth: 0 },
@@ -36,6 +37,7 @@ function fixture(enabled = true, defaultOut = false) {
 		ui: { notify: (message: string) => warnings.push(message) },
 		sessionManager: {
 			getSessionId: () => session,
+			getHeader: () => ({ type: "session", id: session, parentSession }),
 			getLeafEntry: () => journal.at(-1),
 			getEntry: (id: string) => journal[Number(id)],
 		},
@@ -49,7 +51,7 @@ function fixture(enabled = true, defaultOut = false) {
 		appendJournal(entry: Record<string, unknown>) {
 			journal.push({ id: String(journal.length), parentId: journal.length ? String(journal.length - 1) : null, ...entry });
 		},
-		setSession(id: string) { session = id; journal.length = 0; },
+		setSession(id: string, parent?: string) { session = id; parentSession = parent; journal.length = 0; },
 		asSub() { Object.assign(ctx.agent, { kind: "sub", id: "0-Explore", name: "explore", parentId: "Main" }); },
 		load(mode?: "spotlight" | "full", includeText = false, url?: string, token?: string) {
 			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined,
@@ -111,9 +113,31 @@ test("full captures preserve original and completed events including subagent id
 		assert.equal(rows[1].event.intent, "Inspect /project/code");
 		assert.equal(rows[1].agent.parentId, "Main");
 		assert.equal(rows[1].sessionId, "child-session");
+		assert.equal(rows[1].event.spotlightAnchorReason, undefined);
+		assert.equal(rows[1].event.parentSessionId, undefined);
 		assert.deepEqual(rows[2].event.content, content);
+		assert.equal(rows[2].event.spotlightAnchorReason, "no_trace");
 		assert.equal(rows[3].event.result.details.spotlight.request.said, "context");
 		assert.equal(rows[3].event.isError, true);
+		assert.equal(rows[3].event.spotlightAnchorReason, "failure");
+	} finally { f.close(); }
+});
+
+test("full captures record only canonical parent session IDs, not paths or agent IDs", () => {
+	const f = fixture();
+	try {
+		f.load("full");
+		const parentId = "019abcde-f000-7000-8000-000000000001";
+		f.asSub();
+		f.setSession("child-id", parentId);
+		f.start("linked session");
+		f.setSession("child-id", `C:/sessions/${parentId}.jsonl`);
+		f.result();
+		f.setSession("child-id", "Main");
+		f.result();
+		const rows = f.rows();
+		assert.deepEqual(rows.map(row => row.event.parentSessionId), [parentId, undefined, undefined]);
+		assert.ok(rows.every(row => !("parentSessionId" in row) && !("rootSessionId" in row.event)));
 	} finally { f.close(); }
 });
 
@@ -137,34 +161,51 @@ test("full mode records same-call candidate anchors without mistaking gaps or ca
 		f.appendJournal({ type: "message" });
 		f.result({ toolName: "grep", content: [{ type: "text", text: shapedText }], details: { spotlight: shapedTrace } });
 		const [row] = f.rows();
+		assert.equal(row.event.spotlightAnchorReason, "eligible");
 		assert.deepEqual(row.event.spotlightOriginal, {
 			requests: 1, failedRequests: 0, items: 4, candidateAnchors: [[0, 0], [3, 3]],
 		});
 	} finally { f.close(); }
 });
 
-test("full mode keeps journal counts but never asserts a map for held-out, multi-request or mismatched results", () => {
+test("full mode classifies rejected anchors without dropping corroborated request counts", () => {
 	const f = fixture();
 	try {
 		f.load("full");
 		const result = { content: [{ type: "text", text: shapedText }], details: { spotlight: shapedTrace } };
-		const end = (id: string, trace: typeof shapedTrace & { holdout?: boolean } = shapedTrace, observed = shapedText) => f.emit("tool_execution_end", {
-			toolName: "grep", toolCallId: id, isError: false,
+		const end = (id: string, trace: Record<string, unknown> = shapedTrace, observed = shapedText, toolName = "grep") => f.emit("tool_execution_end", {
+			toolName, toolCallId: id, isError: false,
 			result: { ...result, content: [{ type: "text", text: observed }], details: { spotlight: trace } },
 		});
-		const journal = (toolCallId: string, calls: number, holdout = false) => f.appendJournal({ ...shapeJournal, data: {
-			...shapeJournal.data, toolCallId, spotlight: { calls, failures: 0 }, holdout,
+		const journal = (toolCallId: string, fields: Record<string, unknown> = {}) => f.appendJournal({ ...shapeJournal, data: {
+			...shapeJournal.data, toolCallId, ...fields,
 		} });
-		end("unattested", { ...shapedTrace, original: { ...shapedTrace.original, url: "https://example.invalid/do-not-fetch" } });
-		journal("held-out", 1, true); end("held-out", { ...shapedTrace, holdout: true });
-		journal("multi", 2); end("multi");
-		journal("different-text", 1); end("different-text", shapedTrace, `${shapedText}\npost-processing`);
-		journal("invalid-map", 1); end("invalid-map", { ...shapedTrace, original: { ...shapedTrace.original, map: [1, 2, 2, 5] } });
-		journal("invalid-heat", 1); end("invalid-heat", { ...shapedTrace, original: { ...shapedTrace.original, heat: "0-36\n" } });
-		journal("missing-wire-item", 1); end("missing-wire-item", { ...shapedTrace, original: { ...shapedTrace.original, heat: "0-36" } });
+		const original = (fields: Record<string, unknown>) => ({ ...shapedTrace, original: { ...shapedTrace.original, ...fields } });
+		end("no-original", { ...shapedTrace, original: undefined });
+		end("unattested", original({ url: "https://example.invalid/do-not-fetch" }));
+		journal("mismatch", { outChars: 0 }); end("mismatch");
+		journal("held-out", { holdout: true }); end("held-out");
+		journal("score-free", { scoreFree: true }); end("score-free");
+		journal("failed", { spotlight: { calls: 1, failures: 1 } }); end("failed");
+		journal("multi", { spotlight: { calls: 2, failures: 0 } }); end("multi");
+		journal("windowed", { tool: "read" }); end("windowed", { ...original({ windows: [{}] }), tool: "read" }, shapedText, "read");
+		journal("path", { tool: "read" }); end("path", { ...original({ path: file }), tool: "read" }, shapedText, "read");
+		journal("different-text"); end("different-text", shapedTrace, `${shapedText}\npost-processing`);
+		journal("invalid-map"); end("invalid-map", original({ map: [1, 2, 2, 5] }));
+		journal("truncated-map"); end("truncated-map", original({ map: [1, [2, 3], 4] }));
+		journal("invalid-heat"); end("invalid-heat", original({ heat: "0-36\n" }));
+		journal("truncated-heat"); end("truncated-heat", original({ lines: 5001 }));
+		journal("missing-wire-item"); end("missing-wire-item", original({ heat: "0-36" }));
+		journal("no-candidates"); end("no-candidates", original({ map: [null, [1, 3], 4, null] }));
 		const oneRequest = { requests: 1, failedRequests: 0, items: 4 };
-		assert.deepEqual(f.rows().map(row => row.event.spotlightOriginal), [
-			undefined, oneRequest, { requests: 2, failedRequests: 0, items: 4 }, oneRequest, oneRequest, oneRequest, oneRequest,
+		const rows = f.rows();
+		assert.deepEqual(rows.map(row => row.event.spotlightAnchorReason), [
+			"no_original", "journal_missing", "journal_mismatch", "holdout", "score_free", "failure", "multiple_requests",
+			"windowed_read", "path_read", "invalid_map", "invalid_map", "truncated_map", "invalid_heat", "truncated_heat", "invalid_heat", "none",
+		]);
+		assert.deepEqual(rows.map(row => row.event.spotlightOriginal), [
+			undefined, undefined, undefined, oneRequest, oneRequest, { ...oneRequest, failedRequests: 1 }, { ...oneRequest, requests: 2 },
+			oneRequest, oneRequest, oneRequest, oneRequest, oneRequest, oneRequest, oneRequest, oneRequest, oneRequest,
 		]);
 	} finally { f.close(); }
 });
@@ -174,7 +215,9 @@ test("standard trace mode includes subagent outcomes", () => {
 	try {
 		f.load("spotlight"); f.asSub();
 		f.emit("tool_execution_end", { toolCallId: "sub-call", toolName: "grep", result: {}, isError: false });
-		assert.equal(f.rows()[0].agentKind, "sub");
+		const [row] = f.rows();
+		assert.equal(row.agentKind, "sub");
+		assert.ok(!JSON.stringify(row).includes("spotlightAnchorReason"));
 	} finally { f.close(); }
 });
 

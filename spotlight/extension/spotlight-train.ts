@@ -1,4 +1,4 @@
-/** Opt-in observation for OMP 19.8.2. Local by default; remote delivery requires explicit URL and key. */
+/** Opt-in observation for OMP 19.8.3. Local by default; remote delivery requires explicit URL and key. */
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { closeSync, ftruncateSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
@@ -12,6 +12,7 @@ interface ExtensionContext {
 	ui: { notify(message: string, type: "warning"): void };
 	sessionManager: {
 		getSessionId(): string;
+		getHeader?(): unknown;
 		getLeafEntry?(): unknown;
 		getEntry?(id: string): unknown;
 	};
@@ -198,64 +199,93 @@ function shapeJournal(manager: ExtensionContext["sessionManager"], event: Record
 	}
 }
 
-function candidateAnchors(trace: Record<string, unknown>, original: Record<string, unknown>, content: unknown, items: number) {
-	// Only a plain-output window: file-aware reads may add gutters, and other steps can score transformed
-	// views. Held-out/gated traces describe a different rendering than the one available to these hooks.
-	if (trace.tool === "read" || trace.holdout === true || trace.gated === true || trace.scoreFree === true ||
-		original.windows !== undefined || original.path !== undefined || original.start !== 1 ||
-		!Array.isArray(trace.steps) || !trace.steps.includes("window") || !trace.steps.every(step =>
-			step === "window" || step === "seen" || step === "lines")) return;
+type CandidateAnchor = [renderedLine: number, wireItem: number];
+type AnchorRejection = "holdout" | "score_free" | "failure" | "multiple_requests" | "windowed_read" | "path_read"
+	| "invalid_heat" | "truncated_heat" | "invalid_map" | "truncated_map" | "none";
+type AnchorReason = AnchorRejection | "eligible" | "no_trace" | "no_original" | "journal_missing" | "journal_mismatch";
+type AnchorEvidence = {
+	spotlightAnchorReason: AnchorReason;
+	spotlightOriginal?: { requests: number; failedRequests: number; items: number; candidateAnchors?: CandidateAnchor[] };
+};
+
+function candidateAnchors(trace: Record<string, unknown>, original: Record<string, unknown>, content: unknown, items: number): CandidateAnchor[] | AnchorRejection {
+	// Only a plain-output window: file-aware reads may add gutters, and other steps can score transformed views.
+	if (original.windows !== undefined || (typeof original.start === "number" && original.start > 1)) return "windowed_read";
+	if (trace.tool === "read" || original.path !== undefined) return "path_read";
+	if (!Array.isArray(trace.steps) || !trace.steps.includes("window") || !trace.steps.every(step =>
+		step === "window" || step === "seen" || step === "lines")) return "none";
 	const { heat, map, lines } = original;
 	const originalLines = count(lines);
 	// The pinned host only records heat for the first 5,000 rows; trailing unscored rows are implicit.
-	if (!originalLines || originalLines > 5000 || typeof heat !== "string" || heat.length > originalLines ||
-		/[^0-9-]/.test(heat) || !Array.isArray(map) || map.length > 5000 ||
-		!Array.isArray(content) || content.length !== 1) return;
+	if (!originalLines || typeof heat !== "string" || heat.length > originalLines || /[^0-9-]/.test(heat)) return "invalid_heat";
+	if (originalLines > 5000) return "truncated_heat";
+	if (original.start !== 1 || !Array.isArray(map) || !Array.isArray(content) || content.length !== 1) return "invalid_map";
 	const block = record(content[0]);
-	if (block?.type !== "text" || typeof block.text !== "string" || block.text.length !== trace.outChars ||
-		block.text.length > 128 * 1024) return;
+	if (block?.type !== "text" || typeof block.text !== "string" || block.text.length !== trace.outChars) return "invalid_map";
+	if (map.length > 5000 || block.text.length > 128 * 1024) return "truncated_map";
 	const rendered = block.text.split("\n");
-	if (rendered.length !== map.length) return;
+	if (rendered.length !== map.length) return rendered.length > map.length ? "truncated_map" : "invalid_map";
 	const ordinal: number[] = [];
 	let scored = 0;
 	for (let i = 0; i < heat.length; i++) ordinal.push(heat[i] === "-" ? -1 : scored++);
-	if (scored !== items) return;
-	const anchors: [number, number][] = [];
+	if (scored !== items) return "invalid_heat";
+	const anchors: CandidateAnchor[] = [];
 	let previous = 0;
 	for (const [i, position] of map.entries()) {
 		if (position === null) continue;
 		const first = count(Array.isArray(position) ? position[0] : position);
 		const last = count(Array.isArray(position) ? position[1] : position);
 		if (first === undefined || last === undefined || first <= previous || last < first || last > originalLines ||
-			(Array.isArray(position) && position.length !== 2)) return;
+			(Array.isArray(position) && position.length !== 2)) return "invalid_map";
 		previous = last;
 		// Range markers are not data. OMP can also map a clipped prefix as a numeric entry.
 		const candidate = ordinal[first - 1];
 		if (typeof position === "number" && candidate >= 0 && /\S/.test(rendered[i]) &&
 			!/ …\[\+[\d,]+ chars: line \d+\]$/.test(rendered[i])) anchors.push([i, candidate]);
 	}
-	return anchors.length ? anchors : undefined;
+	return anchors.length ? anchors : "none";
 }
 
-function originalEvidence(type: EventName, event: Record<string, unknown>, manager: ExtensionContext["sessionManager"]) {
-	if (type === "tool_execution_start" || event.isError !== false) return;
+function originalEvidence(type: "tool_result" | "tool_execution_end", event: Record<string, unknown>, manager: ExtensionContext["sessionManager"]): AnchorEvidence {
+	if (event.isError !== false) return { spotlightAnchorReason: "failure" };
 	const result = type === "tool_execution_end" ? record(event.result) : event;
 	const trace = record(record(result?.details)?.spotlight);
-	const original = record(trace?.original);
-	if (!trace || !original || trace.tool !== event.toolName || !Number.isSafeInteger(trace.savedTokens)) return;
+	if (!trace || trace.tool !== event.toolName || !Number.isSafeInteger(trace.savedTokens)) return { spotlightAnchorReason: "no_trace" };
+	const original = record(trace.original);
+	if (!original) return { spotlightAnchorReason: "no_original" };
 	// Trace detail fields are replaceable by tools/hooks and getArtifactPath is not call-scoped. Do not use
 	// either URL in the details to read content. The journal corroborates these metrics, not any artifact.
 	const journal = shapeJournal(manager, event);
-	if (!journal || count(trace.inChars) === undefined || count(trace.outChars) === undefined ||
-		journal.inChars !== trace.inChars || journal.outChars !== trace.outChars) return;
+	if (!journal) return { spotlightAnchorReason: "journal_missing" };
+	if (count(trace.inChars) === undefined || count(trace.outChars) === undefined ||
+		journal.inChars !== trace.inChars || journal.outChars !== trace.outChars) return { spotlightAnchorReason: "journal_mismatch" };
 	const usage = record(journal.spotlight);
 	const requests = count(usage?.calls);
 	const failedRequests = count(usage?.failures);
 	const items = count(record(journal.stats)?.spotlightItems) ?? (requests === 0 ? 0 : undefined);
-	if (requests === undefined || failedRequests === undefined || failedRequests > requests || items === undefined) return;
-	const anchors = requests === 1 && failedRequests === 0 && journal.holdout !== true && journal.scoreFree !== true
-		? candidateAnchors(trace, original, result?.content, items) : undefined;
-	return { requests, failedRequests, items, ...(anchors ? { candidateAnchors: anchors } : {}) };
+	if (requests === undefined || failedRequests === undefined || failedRequests > requests || items === undefined) {
+		return { spotlightAnchorReason: "journal_mismatch" };
+	}
+	const spotlightOriginal = { requests, failedRequests, items };
+	let anchors: CandidateAnchor[] | AnchorRejection;
+	// Held-out/gated traces describe a different rendering than the one available to these hooks.
+	if (journal.holdout === true || trace.holdout === true || trace.gated === true) anchors = "holdout";
+	else if (journal.scoreFree === true || trace.scoreFree === true) anchors = "score_free";
+	else if (failedRequests > 0) anchors = "failure";
+	else if (requests > 1) anchors = "multiple_requests";
+	else if (requests === 0) anchors = "none";
+	else anchors = candidateAnchors(trace, original, result?.content, items);
+	return typeof anchors === "string" ? { spotlightAnchorReason: anchors, spotlightOriginal } : {
+		spotlightAnchorReason: "eligible", spotlightOriginal: { ...spotlightOriginal, candidateAnchors: anchors },
+	};
+}
+
+function recordedParentSessionId(manager: ExtensionContext["sessionManager"], sessionId: string) {
+	const header = record(manager.getHeader?.());
+	const parent = header?.parentSession;
+	// OMP 19.8.3 can put a session file path here instead of a minted UUIDv7. Never read or infer from a path.
+	if (header?.type === "session" && header.id === sessionId && typeof parent === "string" && parent.length === 36 &&
+		/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(parent)) return parent;
 }
 
 function traceSummary(tool: string, details: unknown) {
@@ -407,9 +437,12 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 				const event = record(value);
 				if (!event || !id(event.toolCallId) || !id(event.toolName)) return;
 				try {
-					const evidence = originalEvidence(type, event, ctx.sessionManager);
-					append(ctx, { version: 2, at: Date.now(), sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent,
-						event: evidence ? { ...event, spotlightOriginal: evidence } : event });
+					const { sessionManager } = ctx;
+					const sessionId = sessionManager.getSessionId();
+					const parentSessionId = recordedParentSessionId(sessionManager, sessionId);
+					const evidence = type === "tool_execution_start" ? undefined : originalEvidence(type, event, sessionManager);
+					append(ctx, { version: 2, at: Date.now(), sessionId, agent: ctx.agent,
+						event: evidence || parentSessionId ? { ...event, ...evidence, ...(parentSessionId ? { parentSessionId } : {}) } : event });
 				} catch { console.warn("Spotlight: non-serializable event skipped"); }
 			});
 		}
