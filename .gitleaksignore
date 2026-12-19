@@ -1,2 +1,4 @@
-# Non-secret TOKENIZER_VERSION = blake2b-trigram-v1
+# Non-secret tokenizer version identifier in crossenc.py and the historical explanatory comment.
+ee10ac8c2bd4017386bd6654de16b92bed37a3b1:.gitleaksignore:generic-api-key:1
+spotlight/model/crossenc.py:generic-api-key:38
 b10b90dadf2f5936deeb60bd8754bfd36ecaad8e:spotlight/model/crossenc.py:generic-api-key:38
