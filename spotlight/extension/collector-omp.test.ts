@@ -89,6 +89,7 @@ for (const secure of [false, true]) test(`installed OMP ranks through the ${secu
 		OTEL_SDK_DISABLED: "true", NO_COLOR: "1", OMP_DAEMON_IDLE_GRACE_MS: "50",
 		HTTP_PROXY: sink, HTTPS_PROXY: sink, ALL_PROXY: sink, NO_PROXY: "127.0.0.1",
 		STENCIL_CLOUD_URL: sink, STENCIL_SPOTLIGHT_URL: collector.url, STENCIL_API_KEY: fixtureKey,
+		PI_SPOTLIGHT_EXPERIMENT: "1",
 	};
 	let stdout: string;
 	try {

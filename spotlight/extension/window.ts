@@ -20,6 +20,7 @@ type Row = {
 	text: string;
 	preview: string;
 	kind: "body" | "directory" | "file" | "separator" | "blank" | "diagnostic";
+	table?: number[];
 	dir: number;
 	file: number;
 	prefixLength: number;
@@ -119,6 +120,22 @@ function mapRows(text: string, tool: string, lineCap: number, singleFile: boolea
 		if (tool === "grep" && kind === "directory") dir = rows.length;
 	}
 	if (tool === "grep" && !matchFormat) return;
+	if (tool !== "grep") {
+		const body = (i: number) => rows[i].text.slice(rows[i].prefixLength).trim();
+		for (let i = 1; i + 1 < rows.length; i++) {
+			if (!/^\|(?:\s*:?-+:?\s*\|)+$/.test(body(i)) || !body(i - 1).startsWith("|") || !body(i + 1).startsWith("|")) continue;
+			let title = i - 2;
+			while (title >= 0 && !body(title)) title--;
+			const first = title >= 0 && /^#{1,6}\s+/.test(body(title)) ? title : i - 1;
+			const structure: number[] = [];
+			for (let j = first; j <= i; j++) {
+				if (rows[j].preview !== rows[j].text) return;
+				rows[j].kind = "separator";
+				structure.push(j + 1);
+			}
+			while (i + 1 < rows.length && body(i + 1).startsWith("|")) rows[++i].table = structure;
+		}
+	}
 	return { rows, eol: eol || "\n" };
 }
 
@@ -263,6 +280,7 @@ export function selectWindow(text: string, options: WindowOptions): WindowResult
 			if (rows[d - 1].dir === d) break;
 		}
 		if (row.file) rows[row.file - 1].kept = true;
+		if (row.table) for (const n of row.table) rows[n - 1].kept = true;
 	};
 	let head = 0;
 	let tail = 0;
@@ -350,16 +368,17 @@ export function selectWindow(text: string, options: WindowOptions): WindowResult
 			if (rows[d - 1].dir === d) break;
 		}
 		if (row.file) lines.push(row.file);
+		if (row.table) lines.push(...row.table);
 		const required = lines.slice();
 		if (withContext) {
 			for (let other = line - 1; other >= Math.max(1, line - 4); other--) {
 				const before = rows[other - 1];
-				if (before.kind !== "body" || before.collapsed || before.file !== row.file || before.dir !== row.dir) break;
+				if (before.kind !== "body" || before.collapsed || before.file !== row.file || before.dir !== row.dir || before.table !== row.table) break;
 				lines.push(other);
 				if (!BRACKETS.test(before.preview.slice(before.prefixLength).trim())) break;
 			}
 			const after = rows[line];
-			if (after?.kind === "body" && !after.collapsed && after.file === row.file && after.dir === row.dir) lines.push(line + 1);
+			if (after?.kind === "body" && !after.collapsed && after.file === row.file && after.dir === row.dir && after.table === row.table) lines.push(line + 1);
 			if (attempt(lines)) return;
 			attempt(required);
 			return;

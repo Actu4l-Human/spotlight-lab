@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { selectWindow } from "./window";
 
+test("table matches keep title, columns, alignment rule and empty cells within budget", () => {
+	const header = "### Costs\n\n| Name | Owner | Cost |\n| :--- | --- | ---: |";
+	const filler = "| ordinary | somebody | 45 |\n".repeat(40);
+	const text = `start\n${header}\n${filler}| needle |       | 99 |\n${filler}end`;
+	const cut = selectWindow(text, { tool: "read", intent: "needle", budget: 230, lineCap: 400, minSavingChars: 200, footer: "[cut: path]" });
+	assert.ok(cut && cut.text.length <= 230);
+	assert.ok(cut.text.includes(header));
+	assert.ok(cut.text.includes("| needle |       | 99 |"));
+	assert.equal(cut.text.split("| Name |").length, 2);
+});
+
 test("nested grep headings retain every ancestor of the selected match", () => {
 	const filler = Array.from({length: 60}, (_, i) => `*${i+1}| ordinary match`).join("\n");
 	const text = `# first.ts\n${filler}\n# src/\n## tools/\n### native/\n#### chosen.ts\n*10| needle\n# last.ts\n${filler}`;

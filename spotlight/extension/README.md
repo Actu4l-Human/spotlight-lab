@@ -4,11 +4,11 @@ The installed plugin observes main-agent and subagent tool calls without changin
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.5.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.5.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder
-tar -xzf omp-spotlight-recorder-1.5.0.tgz -C omp-spotlight-recorder
+tar -xzf omp-spotlight-recorder-1.5.1.tgz -C omp-spotlight-recorder
 omp install ./omp-spotlight-recorder
 ```
 
@@ -51,7 +51,7 @@ Remote POSIX shell, with the same token set:
 NODE_EXTRA_CA_CERTS="$HOME/collector.crt" \
 SPOTLIGHT_TRAIN=spotlight \
 SPOTLIGHT_TRAIN_URL=https://192.168.1.20:8787/v1/observations \
-STENCIL_SPOTLIGHT_URL=https://192.168.1.20:8787/v1/spotlight omp
+PI_SPOTLIGHT_EXPERIMENT=1 STENCIL_SPOTLIGHT_URL=https://192.168.1.20:8787/v1/spotlight omp
 ```
 
 **Two independent routes:** `SPOTLIGHT_TRAIN_URL` sends observer rows with the collector token instead of writing remotely. `STENCIL_SPOTLIGHT_URL` sends the OMP client's Stencil bearer and raw ranking inputs to the trusted workstation, which forwards them to Stencil Cloud. Use only if authorized to retain those inputs for training. For metadata only, omit `STENCIL_SPOTLIGHT_URL` and leave `SPOTLIGHT_TRAIN_TEXT` unset. For scores only, you need only the ranking override and certificate trust, not the plugin or observer token.
@@ -60,21 +60,24 @@ Check the local `spotlight-train-*.jsonl` and `spotlight-scores-*.jsonl` files; 
 
 ## Collect ranking pairs
 
+OMP 19.8.3 gates `omp spot`, `find` ranking and compaction on `spotlight.experiment.enabled`. The following launch examples opt in explicitly. Only use with approved data and authorized upstream access. To pause collection exit the recording session and unset both URL overrides and `SPOTLIGHT_TRAIN`; leave the experiment off if you want no upstream ranking.
+
 Only run this on a trusted single-user host with authorization to forward to Stencil Cloud and retain ranking inputs and outputs for training. **The collector saves unredacted source, questions and ordered item text**, potentially including credentials or proprietary material. `SPOTLIGHT_TRAIN_TEXT` controls only the passive plugin. OMP sends its real Stencil bearer to the configured endpoint. Never point it at another process, expose the port, or leave an override in a profile. Do not use this for a custom deployment or auth gateway: the only upstream is `https://cloud.stencil.so/v1/spotlight`.
 
 1. On the machine running OMP, start `bun spotlight-collector.ts` from the unpacked directory. Check that this process reports `Listening on http://127.0.0.1:8787/v1/spotlight` **before** starting OMP. If startup fails or the port is occupied, stop; do not set the override.
 2. In a second terminal, use an authorized, already enabled upstream Spotlight profile. Leave the local shaper off. On POSIX run:
 
 ```sh
-STENCIL_SPOTLIGHT_URL=http://127.0.0.1:8787/v1/spotlight SPOTLIGHT_TRAIN=spotlight omp
+PI_SPOTLIGHT_EXPERIMENT=1 STENCIL_SPOTLIGHT_URL=http://127.0.0.1:8787/v1/spotlight SPOTLIGHT_TRAIN=spotlight omp
 ```
 
 PowerShell (in a fresh terminal without preexisting overrides):
 
 ```powershell
+$env:PI_SPOTLIGHT_EXPERIMENT = '1'
 $env:STENCIL_SPOTLIGHT_URL = 'http://127.0.0.1:8787/v1/spotlight'
 $env:SPOTLIGHT_TRAIN = 'spotlight'
-try { omp } finally { Remove-Item Env:STENCIL_SPOTLIGHT_URL, Env:SPOTLIGHT_TRAIN }
+try { omp } finally { Remove-Item Env:STENCIL_SPOTLIGHT_URL, Env:SPOTLIGHT_TRAIN, Env:PI_SPOTLIGHT_EXPERIMENT }
 ```
 
 3. Exit OMP first, clear any override, then stop the collector with Ctrl+C. If the collector exits unexpectedly, stop the configured session. The collector does not retry or implement a fallback upstream.
