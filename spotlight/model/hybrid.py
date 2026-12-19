@@ -55,7 +55,10 @@ class Encoder:
         self.session = ort.InferenceSession(str(model), options, providers=['CPUExecutionProvider'])
 
     def __call__(self, req):
-        text = [req['state'].get('intent') or req['source'], *req['items']]
+        embeddings = self.embed([req['state'].get('intent') or req['source'], *req['items']])
+        return embeddings[1:] @ embeddings[0]
+
+    def embed(self, text):
         order = sorted(range(len(text)), key=lambda i: len(text[i]))
         vectors = []
         for i in range(0, len(order), 64):
@@ -64,8 +67,7 @@ class Encoder:
             mask = np.array([x.attention_mask for x in encoded], dtype=np.int64)
             hidden = self.session.run(None, {'input_ids': ids, 'attention_mask': mask, 'token_type_ids': np.zeros_like(ids)})[0]
             vectors.append(pool(hidden, mask))
-        embeddings = np.concatenate(vectors)[np.argsort(order)]
-        return embeddings[1:] @ embeddings[0]
+        return np.concatenate(vectors)[np.argsort(order)]
 
 
 def classify(session, roots, seen, known_task, known_list):
