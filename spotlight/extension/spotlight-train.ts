@@ -246,13 +246,24 @@ function candidateAnchors(trace: Record<string, unknown>, original: Record<strin
 	return anchors.length ? anchors : "none";
 }
 
-function originalEvidence(type: "tool_result" | "tool_execution_end", event: Record<string, unknown>, manager: ExtensionContext["sessionManager"]): AnchorEvidence {
-	if (event.isError !== false) return { spotlightAnchorReason: "failure" };
+function originalEvidence(type: "tool_result" | "tool_execution_end", event: Record<string, unknown>, manager: ExtensionContext["sessionManager"]) {
 	const result = type === "tool_execution_end" ? record(event.result) : event;
 	const trace = record(record(result?.details)?.spotlight);
-	if (!trace || trace.tool !== event.toolName || !Number.isSafeInteger(trace.savedTokens)) return { spotlightAnchorReason: "no_trace" };
+	const failed = event.isError !== false;
+	if (!trace || trace.tool !== event.toolName || !Number.isSafeInteger(trace.savedTokens)) return { spotlightAnchorReason: failed ? "failure" : "no_trace" };
 	const original = record(trace.original);
-	if (!original) return { spotlightAnchorReason: "no_original" };
+	const noSteps = Array.isArray(trace.steps) && trace.steps.length === 1 && trace.steps[0] === "none";
+	const spotlightProcessing = {
+		noSteps, scoreFree: trace.scoreFree === true, holdout: trace.holdout === true, gated: trace.gated === true,
+		hasOriginal: !!original, hasRankingMetadata: !!record(trace.request),
+		sizeChanged: typeof trace.inChars === "number" && typeof trace.outChars === "number" ? trace.inChars !== trace.outChars : undefined,
+	};
+	if (failed) return { spotlightProcessing, spotlightAnchorReason: "failure" };
+	if (!original) return { spotlightProcessing, spotlightAnchorReason: noSteps && trace.savedTokens === 0 ? "unchanged" : "no_original" };
+	return { spotlightProcessing, ...mappedEvidence(event, manager, trace, original, result?.content) };
+}
+
+function mappedEvidence(event: Record<string, unknown>, manager: ExtensionContext["sessionManager"], trace: Record<string, unknown>, original: Record<string, unknown>, content: unknown): AnchorEvidence {
 	// Trace detail fields are replaceable by tools/hooks and getArtifactPath is not call-scoped. Do not use
 	// either URL in the details to read content. The journal corroborates these metrics, not any artifact.
 	const journal = shapeJournal(manager, event);
@@ -274,7 +285,7 @@ function originalEvidence(type: "tool_result" | "tool_execution_end", event: Rec
 	else if (failedRequests > 0) anchors = "failure";
 	else if (requests > 1) anchors = "multiple_requests";
 	else if (requests === 0) anchors = "none";
-	else anchors = candidateAnchors(trace, original, result?.content, items);
+	else anchors = candidateAnchors(trace, original, content, items);
 	return typeof anchors === "string" ? { spotlightAnchorReason: anchors, spotlightOriginal } : {
 		spotlightAnchorReason: "eligible", spotlightOriginal: { ...spotlightOriginal, candidateAnchors: anchors },
 	};

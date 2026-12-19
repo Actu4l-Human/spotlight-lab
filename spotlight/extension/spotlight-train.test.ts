@@ -153,6 +153,20 @@ const shapeJournal = {
 		spotlight: { calls: 1, failures: 0 }, stats: { spotlightItems: 4 } },
 };
 
+test("no-op and missing original stay distinct with overlapping controls", () => {
+	const f = fixture();
+	try {
+		f.load("full");
+		for (const steps of [["none"], ["window"]]) f.result({ details: { spotlight: {
+			tool: "read", steps, savedTokens: 0, scoreFree: true, holdout: true, inChars: 100, outChars: 95,
+		} } });
+		const events = f.rows().map(row => row.event);
+		assert.deepEqual(events.map(e => e.spotlightAnchorReason), ["unchanged", "no_original"]);
+		assert.deepEqual(events[0].spotlightProcessing, { noSteps: true, scoreFree: true, holdout: true,
+			gated: false, hasOriginal: false, hasRankingMetadata: false, sizeChanged: true });
+	} finally { f.close(); }
+});
+
 test("full mode records same-call candidate anchors without mistaking gaps or capped rows for original text", () => {
 	const f = fixture();
 	try {

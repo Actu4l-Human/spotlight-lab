@@ -4,17 +4,19 @@ The installed plugin observes main-agent and subagent tool calls without changin
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.6.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains this README, `NOTICE`, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.6.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains this README, `NOTICE`, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder
-tar -xzf omp-spotlight-recorder-1.6.0.tgz -C omp-spotlight-recorder
+tar -xzf omp-spotlight-recorder-1.6.1.tgz -C omp-spotlight-recorder
 omp install ./omp-spotlight-recorder
 ```
 
 The local install links the directory: keep it in place. Restart OMP. Alternatively skip `omp install` and add `-e ./omp-spotlight-recorder/spotlight-train.ts` to each invocation. Choose one method, not both. Do not install the whole source checkout into an extension discovery directory.
 
 ## Full training capture (1.4+)
+
+1.6.1 distinguishes `unchanged` (no Spotlight steps and zero reported saving, not necessarily identical bytes) from `no_original`. `event.spotlightProcessing` preserves independent control and size flags alongside the primary reason. Native integration tested with OMP 19.8.4.
 
 From 1.6, inspect `event.spotlightAnchorReason` on result/end events for anchor eligibility and rejection diagnostics. Count unique calls, not duplicate stages. An eligible mapping still needs independent text and heat verification. File-aware reads, holdouts and score-free controls must not be treated as ordinary anchored windows. Agent `parentId` is **not** a parent session identifier; task dispatch references are heuristic and cannot certify independent task families.
 
