@@ -44,6 +44,7 @@ function mapRows(text: string, tool: string, lineCap: number, singleFile: boolea
 	const rows: Row[] = [];
 	let eol = "";
 	let dir = 0;
+	const directories: number[] = [];
 	let file = 0;
 	let matchFormat: "numbered" | "path" | undefined;
 	for (let start = 0; start < text.length;) {
@@ -65,15 +66,20 @@ function mapRows(text: string, tool: string, lineCap: number, singleFile: boolea
 		if (!left) {
 			kind = "blank";
 		} else if (tool === "grep") {
-			if (/^# .+[\\/]\s*$/.test(line)) {
-				dir = rows.length + 1;
-				file = 0;
-				kind = "directory";
-			} else if (/^#{1,2} \S/.test(line)) {
-				// Native grep uses a single # for files at the search root.
-				if (line.startsWith("# ")) dir = 0;
-				file = rows.length + 1;
-				kind = "file";
+			const heading = /^(#{1,32}) \S/.exec(line);
+			if (heading) {
+				const depth = heading[1].length - 1;
+				if (depth > directories.length && depth > 1) return;
+				directories.length = depth;
+				dir = directories.at(-1) ?? 0;
+				if (/[\\/]\s*$/.test(line)) {
+					directories.push(rows.length + 1);
+					file = 0;
+					kind = "directory";
+				} else {
+					file = rows.length + 1;
+					kind = "file";
+				}
 			} else if (/^(?:\.\.\.|--)\s*$/.test(left)) {
 				kind = "separator";
 			} else if (DIAGNOSTIC.test(left)) {
@@ -110,6 +116,7 @@ function mapRows(text: string, tool: string, lineCap: number, singleFile: boolea
 			preview = line.slice(0, end) + CLIP;
 		}
 		rows.push({ text: line, preview, kind, dir, file, prefixLength, kept: false, collapsed: false });
+		if (tool === "grep" && kind === "directory") dir = rows.length;
 	}
 	if (tool === "grep" && !matchFormat) return;
 	return { rows, eol: eol || "\n" };
@@ -251,7 +258,10 @@ export function selectWindow(text: string, options: WindowOptions): WindowResult
 	const pin = (line: number) => {
 		const row = rows[line - 1];
 		row.kept = true;
-		if (row.dir) rows[row.dir - 1].kept = true;
+		for (let d = row.dir; d; d = rows[d - 1].dir) {
+			rows[d - 1].kept = true;
+			if (rows[d - 1].dir === d) break;
+		}
 		if (row.file) rows[row.file - 1].kept = true;
 	};
 	let head = 0;
@@ -335,8 +345,12 @@ export function selectWindow(text: string, options: WindowOptions): WindowResult
 		const row = rows[line - 1];
 		if (row.kept || row.collapsed || row.kind !== "body") return;
 		const lines = [line];
-		if (row.dir) lines.push(row.dir);
+		for (let d = row.dir; d; d = rows[d - 1].dir) {
+			lines.push(d);
+			if (rows[d - 1].dir === d) break;
+		}
 		if (row.file) lines.push(row.file);
+		const required = lines.slice();
 		if (withContext) {
 			for (let other = line - 1; other >= Math.max(1, line - 4); other--) {
 				const before = rows[other - 1];
@@ -347,10 +361,8 @@ export function selectWindow(text: string, options: WindowOptions): WindowResult
 			const after = rows[line];
 			if (after?.kind === "body" && !after.collapsed && after.file === row.file && after.dir === row.dir) lines.push(line + 1);
 			if (attempt(lines)) return;
-			lines.length = 1;
-			lines[0] = line;
-			if (row.dir) lines.push(row.dir);
-			if (row.file) lines.push(row.file);
+			attempt(required);
+			return;
 		}
 		attempt(lines);
 	};

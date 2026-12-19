@@ -4,17 +4,19 @@ The installed plugin observes main-agent and subagent tool calls without changin
 
 ## Install on another machine
 
-Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.4.1.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
+Use OMP 19.8.2 (tested version). Copy `omp-spotlight-recorder-1.5.0.tgz` to the other machine, verify its SHA-256 against the sender's value, and unpack into a new persistent directory. The archive contains only this README, `package.json`, `spotlight-train.ts` and `spotlight-collector.ts`. No checkout or npm install needed. Only the standalone collector needs the Bun CLI (tested with 1.4.2). Skip `omp install` if using just the collector.
 
 ```sh
 mkdir omp-spotlight-recorder
-tar -xzf omp-spotlight-recorder-1.4.1.tgz -C omp-spotlight-recorder
+tar -xzf omp-spotlight-recorder-1.5.0.tgz -C omp-spotlight-recorder
 omp install ./omp-spotlight-recorder
 ```
 
 The local install links the directory: keep it in place. Restart OMP. Alternatively skip `omp install` and add `-e ./omp-spotlight-recorder/spotlight-train.ts` to each invocation. Choose one method, not both. Do not install the whole source checkout into an extension discovery directory.
 
 ## Full training capture (1.4+)
+
+From 1.5, `event.spotlightOriginal` can include matching upstream journal request, failure and candidate counts and optional `candidateAnchors` pairs of zero-based rendered line and wire item indices. Verify the actual candidate strings and heatmap before using these hints. They do not recover hidden text. No tool-supplied artifact path is opened.
 
 Upgrade the receiver first, then set `SPOTLIGHT_TRAIN=full` instead of `spotlight` on the remote host. This includes subagents and writes the JSON-serializable OMP `tool_execution_start`, `tool_result` and `tool_execution_end` events separately, including failures, original identifiers, arguments, intent, content and details as exposed by each hook. Group version 2 rows by `sessionId`, `agent.id` and `event.toolCallId`; count end events, not rows. Some advisor calls expose only `tool_result`. Host-side filtering and prior shaping cannot be reversed. The 16 MiB limit is per event in full mode, not per file. Monitor disk space. Authentication headers are never recorded, but tool events may themselves contain secrets. Use only for authorized work. The collector's state-enabled mode now keeps the original ranking session ID when provided. Session IDs alone cannot identify a particular ranking request.
 

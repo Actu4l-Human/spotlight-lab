@@ -129,7 +129,11 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 	const rows = Array.from({ length: 27 }, (_, index) =>
 		`record ${String(index + 1).padStart(2, "0")} ${index === 13 ? rare : "ordinary"} ${"synthetic payload ".repeat(8)}end`,
 	);
-	for (const [index, name] of ["01-earlier.txt", "02-records.txt", "03-later.txt"].entries()) {
+	// Matching siblings at each depth prevent OMP's path tree from folding the ancestors.
+	mkdirSync(join(cwd, "src", "tools", "native"), { recursive: true });
+	writeFileSync(join(cwd, "src", "parent.txt"), "record parent\n");
+	writeFileSync(join(cwd, "src", "tools", "sibling.txt"), "record sibling\n");
+	for (const [index, name] of ["01-earlier.txt", "src/tools/native/02-records.txt", "03-later.txt"].entries()) {
 		writeFileSync(join(cwd, name), `${rows.slice(index * 9, (index + 1) * 9).join("\n")}\n`);
 	}
 	const source = Array.from({ length: 40 }, (_, index) =>
@@ -201,6 +205,8 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 	const original = result(baseline.events, "smoke_grep", "grep").text;
 	assert.ok(rows.every(row => original.includes(row)) && original.includes("02-records.txt"),
 		"The native grep fixture must include every match and the middle filename without upstream truncation");
+	const chain = /^# src\/\r?$[\s\S]*?^## tools\/\r?$[\s\S]*?^### native\/\r?$[\s\S]*?^#### 02-records\.txt(?:#\S+)?\r?$([^#]*?)zirconiumchronometer/m;
+	assert.match(original, chain, "Native grep did not produce the nested file and match");
 	const whole = result(baseline.events, "smoke_source", "read").text;
 	assert.ok(whole.trimEnd() === source.join("\n"), "The whole-file fixture was not returned in full");
 	const outlined = result(baseline.events, "smoke_outline", "read");
@@ -225,7 +231,7 @@ test("OMP shapes recoverable native results and preserves denied, outlined, fail
 	assert.ok(shaped, "OMP executable disappeared after the baseline run");
 	assertProbe(shaped.events, shaped.spillDir);
 	const grep = result(shaped.events, "smoke_grep", "grep").text;
-	assert.ok(grep.includes(rare) && grep.includes("02-records.txt"), "Spotlight dropped the rare match or its filename");
+	assert.match(grep, chain, "Spotlight dropped the match or one of its native directory headings");
 	assertRecovery(shaped.events, shaped.spillDir, "smoke_grep", original, grep);
 	const glob = result(shaped.events, "smoke_glob", "glob").text;
 	assert.match(glob, /item019-/);

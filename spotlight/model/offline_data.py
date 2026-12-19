@@ -88,7 +88,7 @@ def split(rows, roots):
             for s, root in roots.items() if root in counts}
 
 
-def prepare(root):
+def prepare(root, previous=None):
     agents, tasks, observations = {}, [], []
     stages = defaultdict(set)
     controls = Counter()
@@ -126,6 +126,10 @@ def prepare(root):
             raise ValueError(f'Invalid ranking at row {i + 1}')
     joins = join_requests(rows, observations)
     parts = split(rows, roots)
+    if previous:
+        with (previous / 'manifest.jsonl').open(encoding='utf8') as prior:
+            assigned = {r['family']: r['split'] for r in map(json.loads, prior) if r['family']}
+        parts = {session: assigned.get(family, 'reserved') for session, family in roots.items()}
     dominant = Counter(r['request']['questions']['line']['probe'] for r in rows if 'line' in r['request']['questions']).most_common(1)[0][0]
     counts, excluded = Counter(), Counter()
     with (root / 'manifest.jsonl').open('x', encoding='utf8') as out:
@@ -154,4 +158,6 @@ def prepare(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run')
-    prepare(freeze(Path.home() / '.omp' / 'spotlight-training', parser.parse_args().run))
+    parser.add_argument('--previous', type=Path, help='reuse family splits, reserving newly observed families')
+    args = parser.parse_args()
+    prepare(freeze(Path.home() / '.omp' / 'spotlight-training', args.run), args.previous)

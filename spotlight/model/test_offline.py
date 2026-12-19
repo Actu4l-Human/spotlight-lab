@@ -5,9 +5,25 @@ from pathlib import Path
 
 from offline_data import families, freeze, heat, snapshot, split, join_requests
 from offline import features, fit, predict
+from objectives import aligned, train_objectives, np
 
 
 class OfflineTests(unittest.TestCase):
+    def test_alignment_preserves_duplicate_positions_and_rejects_mismatched_heat(self):
+        items = ['same', 'same', 'other']
+        scores = [1, 0, .5]
+        self.assertEqual(aligned(items, scores, {'heat': '9-05', 'text': 'same\n \nsame\nother'}),
+                         (['same', ' ', 'same', 'other'], [0, 2, 3], True))
+        self.assertEqual(aligned(items, scores, {'heat': '9-05'})[1:], ([0, 2, 3], False))
+        self.assertIsNone(aligned(items, scores, {'heat': '0-95'}))
+        self.assertIsNone(aligned(items, scores, {'heat': '9-05', 'text': 'other', 'anchors': [[0, 0]]}))
+
+    def test_objectives_learn_later_item_preference(self):
+        req = {'source': 'test', 'items': ['a', 'b', 'c'], 'state': {}, 'questions': {'line': {'probe': 'pick'}}}
+        x = features(req)
+        for weights in train_objectives([x], [np.array([0., .2, 1.])]).values():
+            pred = predict(x, 'context', weights)
+            self.assertEqual(pred.index(max(pred)), 2)
     def test_snapshot_excludes_partial_tail_and_never_replaces_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'scores'

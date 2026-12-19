@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { selectWindow } from "./window";
 
+test("nested grep headings retain every ancestor of the selected match", () => {
+	const filler = Array.from({length: 60}, (_, i) => `*${i+1}| ordinary match`).join("\n");
+	const text = `# first.ts\n${filler}\n# src/\n## tools/\n### native/\n#### chosen.ts\n*10| needle\n# last.ts\n${filler}`;
+	const result = selectWindow(text, { tool: "grep", intent: "needle", budget: 350, minSavingChars: 200, lineCap: 400, footer: "[cut: path]" });
+	assert.ok(result?.text.includes("# src/\n## tools/\n### native/\n#### chosen.ts\n*10| needle"));
+});
+
 const footer = "[cut: C:/private recovery/result.log]";
 const bash = { tool: "bash", budget: 260, lineCap: 400, minSavingChars: 50, footer, intent: "" };
 const filler = (count: number) => Array.from({ length: count }, (_, i) => `hay ${i + 1} ${"x".repeat(46)}`);
