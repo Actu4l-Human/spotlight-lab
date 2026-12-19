@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { inputFile, inputIntent, readId } from "./fixtures/omp-recorder-provider";
+import { startCollector } from "./spotlight-collector";
+
+const exec = promisify(execFile);
 
 const prompt = "Inspect the synthetic azurite semaphore record.";
 const textMarker = "synthetic alabaster paragraph";
@@ -25,9 +31,18 @@ type Event = {
 	};
 };
 
-test("a locally installed recorder is opt-in, private and passive in a native OMP turn", { timeout: 30_000 }, t => {
+test("a locally installed recorder is opt-in, private and passive with local or remote capture", { timeout: 45_000 }, async t => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "spotlight-recorder-install-")));
-	t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+	let closeCollector: (() => Promise<void>) | undefined;
+	let closeRelay: (() => Promise<void>) | undefined;
+	t.after(async () => {
+		try {
+			try { await closeRelay?.(); }
+			finally { await closeCollector?.(); }
+		} finally {
+			await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		}
+	});
 	const cwd = join(root, "workspace");
 	const home = join(root, "home");
 	const agentDir = join(home, ".omp", "agent");
@@ -47,6 +62,7 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 	].join("\n"));
 
 	// Inherit OS launch necessities, not account credentials, config or feature flags.
+	const sink = "http://127.0.0.1:1";
 	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH, PATHEXT: process.env.PATHEXT, SystemRoot: process.env.SystemRoot,
 		WINDIR: process.env.WINDIR, ComSpec: process.env.ComSpec,
@@ -56,39 +72,39 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 		OTEL_SDK_DISABLED: "true", NO_COLOR: "1", PI_INTENT_TRACING: "1",
 		OMP_DAEMON_IDLE_GRACE_MS: "50", BUN_INSTALL_CACHE_DIR: join(root, "bun-cache"),
 		npm_config_cache: join(root, "npm-cache"), npm_config_offline: "true",
+		HTTP_PROXY: sink, HTTPS_PROXY: sink, ALL_PROXY: sink, NO_PROXY: "127.0.0.1",
+		STENCIL_CLOUD_URL: sink, STENCIL_SPOTLIGHT_URL: sink,
 	};
-	function run(args: string[], vars = env) {
-		return spawnSync("omp", args, {
-			cwd, env: vars, encoding: "utf8", timeout: 6_000, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
-		});
-	}
-	function successful(run: SpawnSyncReturns<string>, step: string): string {
-		if (run.error) throw run.error;
-		const diagnostics = `${run.stderr}\n${run.stdout}`.replaceAll("\\", "/")
-			.replaceAll(root.replaceAll("\\", "/"), "<smoke>").trim();
-		assert.equal(run.status, 0, `OMP ${step} failed: ${diagnostics.slice(0, 750)}`);
-		return run.stdout;
+	async function run(args: string[], step: string, vars = env): Promise<string> {
+		try {
+			const { stdout } = await exec("omp", args, {
+				cwd, env: vars, encoding: "utf8", timeout: 6_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+			});
+			return stdout;
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code === "ENOENT" ||
+				!("stderr" in error) || !("stdout" in error)) throw error;
+			const diagnostics = `${error.stderr}\n${error.stdout}`.replaceAll("\\", "/")
+				.replaceAll(root.replaceAll("\\", "/"), "<smoke>").trim();
+			throw new Error(`OMP ${step} failed: ${diagnostics.slice(0, 750)}`);
+		}
 	}
 
-	const install = run(["install", packageDir]);
-	if (install.error && "code" in install.error && install.error.code === "ENOENT") {
-		return t.skip("OMP executable not found on PATH");
+	try {
+		await run(["install", packageDir], "local package install");
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return t.skip("OMP executable not found on PATH");
+		throw error;
 	}
-	successful(install, "local package install");
 
-	function turn(mode: "baseline" | "disabled" | "enabled" | "upstream") {
-		const output = join(root, `${mode}.jsonl`);
+	async function turn(mode: string, recorderEnv: NodeJS.ProcessEnv) {
 		const promptDigests = join(root, `${mode}-system-prompts`);
-		const stdout = successful(run([
+		const stdout = await run([
 			"--mode", "json", "--no-session", "--offline", "--no-prewalk", "--no-title", "--no-lsp",
 			"--no-skills", "--no-rules", "--no-context-files", "--tools", "read", "--approval-mode", "always-ask",
 			"--model", "spotlight-recorder-smoke/scripted", "--extension", provider,
 			...(mode === "baseline" ? ["--no-extensions"] : []), prompt,
-		], {
-			...env, SPOTLIGHT_SMOKE_PROMPT_DIGESTS: promptDigests, SPOTLIGHT_TRAIN_OUT: output,
-			...(mode === "disabled" ? {} : { SPOTLIGHT_TRAIN: "spotlight" }),
-			...(mode === "upstream" ? { PI_SPOTLIGHT_EXPERIMENT: "1" } : {}),
-		}), `${mode} turn`);
+		], `${mode} turn`, { ...env, ...recorderEnv, SPOTLIGHT_SMOKE_PROMPT_DIGESTS: promptDigests });
 		const events: Event[] = stdout.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
 		assert.deepEqual(events.filter(event => event.type === "tool_execution_start")
 			.map(event => [event.toolName, event.toolCallId]), [["read", readId]], `${mode}: expected exactly one native read`);
@@ -96,32 +112,104 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 			&& event.message.toolCallId === readId)?.message;
 		assert.equal(result?.isError, false, `${mode}: the native read did not succeed`);
 		assert.equal(result.content.find(block => block.type === "text")?.text?.trimEnd(), body, `${mode}: the read body changed`);
-		return { output, systemPromptDigests: readFileSync(promptDigests, "utf8") };
+		assert.ok(events.some(event => event.type === "message_end" && event.message?.role === "assistant" &&
+			event.message.content.some(block => block.type === "text" && block.text === "Offline recorder smoke complete.")),
+		`${mode}: the scripted assistant did not complete`);
+		return readFileSync(promptDigests, "utf8");
 	}
 
-	const baseline = turn("baseline");
-	assert.ok(!existsSync(baseline.output), "Baseline unexpectedly recorded with extension discovery off");
-	const disabled = turn("disabled");
-	assert.ok(!existsSync(disabled.output), "Installing the recorder must not enable it");
-	assert.equal(disabled.systemPromptDigests, baseline.systemPromptDigests, "Disabled recorder changed the model's system prompts");
+	function assertPrivateCapture(capture: string, ...extraMarkers: string[]) {
+		const portableCapture = capture.replaceAll("\\\\", "/");
+		for (const marker of [textMarker, prompt, inputIntent, inputFile, readId, cwd.replaceAll("\\", "/"), ...extraMarkers]) {
+			assert.ok(!portableCapture.includes(marker), "The recorder wrote raw turn data or a credential");
+		}
+		assert.doesNotMatch(capture, /"(?:text|content|observation|intent|prompt|user|source|args|path|cwd|authorization|token)"\s*:/i);
+	}
 
-	const enabled = turn("enabled");
-	assert.equal(enabled.systemPromptDigests, baseline.systemPromptDigests, "Enabled recorder changed the model's system prompts");
-	assert.ok(existsSync(enabled.output), "OMP discovered no active recorder from the installed package");
-	const captured = readFileSync(enabled.output, "utf8");
+	const enabledEnv = { SPOTLIGHT_TRAIN: "spotlight" };
+	const baselineOut = join(root, "baseline.jsonl");
+	const baseline = await turn("baseline", { ...enabledEnv, SPOTLIGHT_TRAIN_OUT: baselineOut });
+	assert.ok(!existsSync(baselineOut), "Baseline unexpectedly recorded with extension discovery off");
+	const disabledOut = join(root, "disabled.jsonl");
+	const disabled = await turn("disabled", { SPOTLIGHT_TRAIN_OUT: disabledOut });
+	assert.ok(!existsSync(disabledOut), "Installing the recorder must not enable it");
+	assert.equal(disabled, baseline, "Disabled recorder changed the model's system prompts");
+
+	const enabledOut = join(root, "enabled.jsonl");
+	const enabled = await turn("enabled", { ...enabledEnv, SPOTLIGHT_TRAIN_OUT: enabledOut });
+	assert.equal(enabled, baseline, "Enabled recorder changed the model's system prompts");
+	assert.ok(existsSync(enabledOut), "OMP discovered no active recorder from the installed package");
+	const captured = readFileSync(enabledOut, "utf8");
 	const rows: Record<string, unknown>[] = captured.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
 	assert.ok(rows.some(row => row.tool === "read" && row.status === "untraced"), "No untraced native read was recorded");
-	const portableCapture = captured.replaceAll("\\\\", "/");
-	for (const marker of [textMarker, prompt, inputIntent, inputFile, readId, cwd.replaceAll("\\", "/")]) {
-		assert.ok(!portableCapture.includes(marker), "The recorder wrote raw turn data");
-	}
-	assert.doesNotMatch(captured, /"(?:text|content|observation|intent|prompt|user|source|args|path|cwd)"\s*:/i);
+	assertPrivateCapture(captured);
 
 	// Exercise real deterministic upstream Spotlight. Offline, no account or ranking service.
-	const upstream = turn("upstream");
-	const trace = JSON.parse(readFileSync(upstream.output, "utf8").trim());
+	const upstreamOut = join(root, "upstream.jsonl");
+	await turn("upstream", { ...enabledEnv, SPOTLIGHT_TRAIN_OUT: upstreamOut, PI_SPOTLIGHT_EXPERIMENT: "1" });
+	const trace = JSON.parse(readFileSync(upstreamOut, "utf8").trim());
 	assert.ok(trace.status === "traced" || trace.status === "score-free", "Expected native Spotlight trace, not an inferred ranking");
 	assert.equal(trace.tool, "read");
 	assert.ok(trace.spotlight.inTokens > 0 && trace.spotlight.outTokens > 0);
 	assert.equal(trace.observation, undefined);
+
+	const token = "synthetic-recorder-collector-token-only";
+	const rankingsFile = join(root, "collector-rankings.jsonl");
+	const observationsFile = join(root, "collector-observations.jsonl");
+	let attemptedUpstream = false;
+	const collector = startCollector({
+		file: rankingsFile,
+		port: 0,
+		observer: { file: observationsFile, token },
+		transport: (async () => {
+			attemptedUpstream = true;
+			throw new Error("Observer capture must not call the upstream ranking service");
+		}) as typeof fetch,
+	});
+	closeCollector = () => collector.close();
+
+	// Model a reverse tunnel at the TCP level: the collector receives the relay's Host header unchanged.
+	const loopback = "127.0.0.1";
+	const collectorPort = Number(new URL(collector.url).port);
+	const sockets = new Set<Socket>();
+	let relayConnections = 0;
+	const relay = createServer(remote => {
+		relayConnections++;
+		const local = createConnection(collectorPort, loopback);
+		for (const socket of [remote, local]) {
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+		}
+		remote.on("error", () => local.destroy());
+		local.on("error", () => remote.destroy());
+		remote.pipe(local).pipe(remote);
+	});
+	await once(relay.listen(0, loopback), "listening");
+	closeRelay = () => {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		for (const socket of sockets) socket.destroy();
+		relay.close(error => error ? reject(error) : resolve());
+		return promise;
+	};
+	const address = relay.address();
+	assert.ok(address && typeof address !== "string");
+	const remoteEnv = {
+		SPOTLIGHT_TRAIN_URL: `http://${loopback}:${address.port}/v1/observations`,
+		SPOTLIGHT_COLLECTOR_TOKEN: token,
+	};
+	const remoteDisabled = await turn("remote-disabled", remoteEnv);
+	assert.equal(remoteDisabled, baseline, "Remote configuration changed the model's system prompts before opt-in");
+	assert.equal(relayConnections, 0, "Remote recorder connected before opt-in");
+	assert.equal(readFileSync(observationsFile, "utf8"), "", "Remote capture was not opt-in");
+
+	const remote = await turn("remote", { ...remoteEnv, ...enabledEnv });
+	assert.equal(remote, baseline, "Remote recorder changed the model's system prompts");
+	assert.ok(!attemptedUpstream, "Observer capture attempted to use ranking transport");
+	assert.equal(readFileSync(rankingsFile, "utf8"), "", "Observer events leaked into ranking captures");
+	assert.ok(!existsSync(join(home, ".omp", "spotlight-training")), "Remote recorder wrote to the default local capture directory");
+	const observed = readFileSync(observationsFile, "utf8");
+	assert.ok(observed.trim(), "Collector did not record the native read");
+	assertPrivateCapture(observed, token);
+	const observations: Record<string, unknown>[] = observed.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
+	assert.deepEqual(observations.map(({ tool, status }) => ({ tool, status })), [{ tool: "read", status: "untraced" }]);
 });
