@@ -10,7 +10,11 @@ interface ExtensionContext {
 	agent: { kind: "main" | "sub" };
 	hasUI: boolean;
 	ui: { notify(message: string, type: "warning"): void };
-	sessionManager: { getSessionId(): string };
+	sessionManager: {
+		getSessionId(): string;
+		getLeafEntry?(): unknown;
+		getEntry?(id: string): unknown;
+	};
 }
 
 type EventName =
@@ -182,6 +186,78 @@ function count(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+function shapeJournal(manager: ExtensionContext["sessionManager"], event: Record<string, unknown>) {
+	let entry = record(manager.getLeafEntry?.());
+	// Parallel calls can append entries between shaping and this hook. Do not copy or scan the entire journal.
+	for (let depth = 0; entry && depth < 64; depth++) {
+		if (entry.type === "custom" && entry.customType === "spotlight:shape") {
+			const data = record(entry.data);
+			if (data && data.toolCallId === event.toolCallId && data.tool === event.toolName) return data;
+		}
+		entry = typeof entry.parentId === "string" ? record(manager.getEntry?.(entry.parentId)) : undefined;
+	}
+}
+
+function candidateAnchors(trace: Record<string, unknown>, original: Record<string, unknown>, content: unknown, items: number) {
+	// Only a plain-output window: file-aware reads may add gutters, and other steps can score transformed
+	// views. Held-out/gated traces describe a different rendering than the one available to these hooks.
+	if (trace.tool === "read" || trace.holdout === true || trace.gated === true || trace.scoreFree === true ||
+		original.windows !== undefined || original.path !== undefined || original.start !== 1 ||
+		!Array.isArray(trace.steps) || !trace.steps.includes("window") || !trace.steps.every(step =>
+			step === "window" || step === "seen" || step === "lines")) return;
+	const { heat, map, lines } = original;
+	const originalLines = count(lines);
+	// The pinned host only records heat for the first 5,000 rows; trailing unscored rows are implicit.
+	if (!originalLines || originalLines > 5000 || typeof heat !== "string" || heat.length > originalLines ||
+		/[^0-9-]/.test(heat) || !Array.isArray(map) || map.length > 5000 ||
+		!Array.isArray(content) || content.length !== 1) return;
+	const block = record(content[0]);
+	if (block?.type !== "text" || typeof block.text !== "string" || block.text.length !== trace.outChars ||
+		block.text.length > 128 * 1024) return;
+	const rendered = block.text.split("\n");
+	if (rendered.length !== map.length) return;
+	const ordinal: number[] = [];
+	let scored = 0;
+	for (let i = 0; i < heat.length; i++) ordinal.push(heat[i] === "-" ? -1 : scored++);
+	if (scored !== items) return;
+	const anchors: [number, number][] = [];
+	let previous = 0;
+	for (const [i, position] of map.entries()) {
+		if (position === null) continue;
+		const first = count(Array.isArray(position) ? position[0] : position);
+		const last = count(Array.isArray(position) ? position[1] : position);
+		if (first === undefined || last === undefined || first <= previous || last < first || last > originalLines ||
+			(Array.isArray(position) && position.length !== 2)) return;
+		previous = last;
+		// Range markers are not data. OMP can also map a clipped prefix as a numeric entry.
+		const candidate = ordinal[first - 1];
+		if (typeof position === "number" && candidate >= 0 && /\S/.test(rendered[i]) &&
+			!/ …\[\+[\d,]+ chars: line \d+\]$/.test(rendered[i])) anchors.push([i, candidate]);
+	}
+	return anchors.length ? anchors : undefined;
+}
+
+function originalEvidence(type: EventName, event: Record<string, unknown>, manager: ExtensionContext["sessionManager"]) {
+	if (type === "tool_execution_start" || event.isError !== false) return;
+	const result = type === "tool_execution_end" ? record(event.result) : event;
+	const trace = record(record(result?.details)?.spotlight);
+	const original = record(trace?.original);
+	if (!trace || !original || trace.tool !== event.toolName || !Number.isSafeInteger(trace.savedTokens)) return;
+	// Trace detail fields are replaceable by tools/hooks and getArtifactPath is not call-scoped. Do not use
+	// either URL in the details to read content. The journal corroborates these metrics, not any artifact.
+	const journal = shapeJournal(manager, event);
+	if (!journal || count(trace.inChars) === undefined || count(trace.outChars) === undefined ||
+		journal.inChars !== trace.inChars || journal.outChars !== trace.outChars) return;
+	const usage = record(journal.spotlight);
+	const requests = count(usage?.calls);
+	const failedRequests = count(usage?.failures);
+	const items = count(record(journal.stats)?.spotlightItems) ?? (requests === 0 ? 0 : undefined);
+	if (requests === undefined || failedRequests === undefined || failedRequests > requests || items === undefined) return;
+	const anchors = requests === 1 && failedRequests === 0 && journal.holdout !== true && journal.scoreFree !== true
+		? candidateAnchors(trace, original, result?.content, items) : undefined;
+	return { requests, failedRequests, items, ...(anchors ? { candidateAnchors: anchors } : {}) };
+}
+
 function traceSummary(tool: string, details: unknown) {
 	const trace = record(record(details)?.spotlight);
 	if (!trace || trace.tool !== tool || !Number.isSafeInteger(trace.savedTokens)) return { status: "untraced" };
@@ -331,7 +407,9 @@ export default function spotlightTrain(pi: ExtensionAPI): void {
 				const event = record(value);
 				if (!event || !id(event.toolCallId) || !id(event.toolName)) return;
 				try {
-					append(ctx, { version: 2, at: Date.now(), sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent, event });
+					const evidence = originalEvidence(type, event, ctx.sessionManager);
+					append(ctx, { version: 2, at: Date.now(), sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent,
+						event: evidence ? { ...event, spotlightOriginal: evidence } : event });
 				} catch { console.warn("Spotlight: non-serializable event skipped"); }
 			});
 		}

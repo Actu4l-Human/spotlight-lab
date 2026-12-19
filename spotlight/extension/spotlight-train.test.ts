@@ -28,12 +28,17 @@ function fixture(enabled = true, defaultOut = false) {
 	const handlers = new Map<string, Handler>();
 	const warnings: string[] = [];
 	let session = "session-original";
+	const journal: Record<string, unknown>[] = [];
 	const ctx = {
 		cwd,
 		agent: { id: "Main", name: "main", kind: "main" as const, depth: 0 },
 		hasUI: true,
 		ui: { notify: (message: string) => warnings.push(message) },
-		sessionManager: { getSessionId: () => session },
+		sessionManager: {
+			getSessionId: () => session,
+			getLeafEntry: () => journal.at(-1),
+			getEntry: (id: string) => journal[Number(id)],
+		},
 	};
 	const emit = (type: string, fields: Record<string, unknown> = {}) => handlers.get(type)?.({ type, ...fields }, ctx);
 	return {
@@ -41,7 +46,10 @@ function fixture(enabled = true, defaultOut = false) {
 		home,
 		out,
 		warnings,
-		setSession(id: string) { session = id; },
+		appendJournal(entry: Record<string, unknown>) {
+			journal.push({ id: String(journal.length), parentId: journal.length ? String(journal.length - 1) : null, ...entry });
+		},
+		setSession(id: string) { session = id; journal.length = 0; },
 		asSub() { Object.assign(ctx.agent, { kind: "sub", id: "0-Explore", name: "explore", parentId: "Main" }); },
 		load(mode?: "spotlight" | "full", includeText = false, url?: string, token?: string) {
 			const config = { ...env, SPOTLIGHT_TRAIN: mode ?? env.SPOTLIGHT_TRAIN, SPOTLIGHT_TRAIN_TEXT: includeText ? "1" : undefined,
@@ -106,6 +114,58 @@ test("full captures preserve original and completed events including subagent id
 		assert.deepEqual(rows[2].event.content, content);
 		assert.equal(rows[3].event.result.details.spotlight.request.said, "context");
 		assert.equal(rows[3].event.isError, true);
+	} finally { f.close(); }
+});
+
+const shapedText = "head\n… [2-3]\nshortened …[+300 chars: line 4]\ntail";
+const shapedTrace = {
+	tool: "grep", steps: ["window", "lines"], inChars: 380, outChars: shapedText.length,
+	inTokens: 125, outTokens: 18, savedTokens: 107,
+	original: { url: "local://12.log", start: 1, lines: 5, heat: "0-369", map: [1, [2, 3], 4, 5] },
+};
+const shapeJournal = {
+	type: "custom", customType: "spotlight:shape",
+	data: { toolCallId: "call-original", tool: "grep", inChars: shapedTrace.inChars, outChars: shapedTrace.outChars,
+		spotlight: { calls: 1, failures: 0 }, stats: { spotlightItems: 4 } },
+};
+
+test("full mode records same-call candidate anchors without mistaking gaps or capped rows for original text", () => {
+	const f = fixture();
+	try {
+		f.load("full");
+		f.appendJournal(shapeJournal);
+		f.appendJournal({ type: "message" });
+		f.result({ toolName: "grep", content: [{ type: "text", text: shapedText }], details: { spotlight: shapedTrace } });
+		const [row] = f.rows();
+		assert.deepEqual(row.event.spotlightOriginal, {
+			requests: 1, failedRequests: 0, items: 4, candidateAnchors: [[0, 0], [3, 3]],
+		});
+	} finally { f.close(); }
+});
+
+test("full mode keeps journal counts but never asserts a map for held-out, multi-request or mismatched results", () => {
+	const f = fixture();
+	try {
+		f.load("full");
+		const result = { content: [{ type: "text", text: shapedText }], details: { spotlight: shapedTrace } };
+		const end = (id: string, trace: typeof shapedTrace & { holdout?: boolean } = shapedTrace, observed = shapedText) => f.emit("tool_execution_end", {
+			toolName: "grep", toolCallId: id, isError: false,
+			result: { ...result, content: [{ type: "text", text: observed }], details: { spotlight: trace } },
+		});
+		const journal = (toolCallId: string, calls: number, holdout = false) => f.appendJournal({ ...shapeJournal, data: {
+			...shapeJournal.data, toolCallId, spotlight: { calls, failures: 0 }, holdout,
+		} });
+		end("unattested", { ...shapedTrace, original: { ...shapedTrace.original, url: "https://example.invalid/do-not-fetch" } });
+		journal("held-out", 1, true); end("held-out", { ...shapedTrace, holdout: true });
+		journal("multi", 2); end("multi");
+		journal("different-text", 1); end("different-text", shapedTrace, `${shapedText}\npost-processing`);
+		journal("invalid-map", 1); end("invalid-map", { ...shapedTrace, original: { ...shapedTrace.original, map: [1, 2, 2, 5] } });
+		journal("invalid-heat", 1); end("invalid-heat", { ...shapedTrace, original: { ...shapedTrace.original, heat: "0-36\n" } });
+		journal("missing-wire-item", 1); end("missing-wire-item", { ...shapedTrace, original: { ...shapedTrace.original, heat: "0-36" } });
+		const oneRequest = { requests: 1, failedRequests: 0, items: 4 };
+		assert.deepEqual(f.rows().map(row => row.event.spotlightOriginal), [
+			undefined, oneRequest, { requests: 2, failedRequests: 0, items: 4 }, oneRequest, oneRequest, oneRequest, oneRequest,
+		]);
 	} finally { f.close(); }
 });
 
