@@ -12,12 +12,14 @@ cap, seen-collapse, lexical window) plus a spill file and read-back footer, with
 
 Use the **passive recorder**, not the local shaper, for remote work with upstream Spotlight/Whiskers. See the [install, consent, and capture guide](extension/README.md). Use `SPOTLIGHT_TRAIN=spotlight` for metadata only; this mode suppresses the local shaper, including its recovery check. Never assume an untraced or score-free call is a Whiskers label.
 
+For **actual teacher score vectors**, run the optional [single-file loopback collector](extension/README.md#collect-ranking-pairs) with Bun. Installing the recorder alone never activates the collector. It records sensitive ranking candidates even when the passive observer is metadata-only.
+
 Build the standalone transfer archive from the project root (no `node_modules`, training data, credentials, local shaper or tests):
 
 ```sh
 mkdir -p dist
-tar -czf dist/omp-spotlight-recorder-1.0.0.tgz -C spotlight/extension package.json spotlight-train.ts README.md
-sha256sum dist/omp-spotlight-recorder-1.0.0.tgz
+tar -czf dist/omp-spotlight-recorder-1.1.0.tgz -C spotlight/extension package.json spotlight-train.ts spotlight-collector.ts README.md
+sha256sum dist/omp-spotlight-recorder-1.1.0.tgz
 ```
 
 ## Replay the local shaper evaluation

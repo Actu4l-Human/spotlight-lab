@@ -362,5 +362,6 @@ $RECYCLE.BIN/
 
 # Local Spotlight capture (the default destination is outside the checkout).
 spotlight-train*.jsonl
+spotlight-scores-*.jsonl
 /.spotlight-train-test-*/
 

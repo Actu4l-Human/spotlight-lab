@@ -33,7 +33,7 @@ test("a locally installed recorder is opt-in, private and passive in a native OM
 	const agentDir = join(home, ".omp", "agent");
 	const packageDir = join(root, "package");
 	for (const dir of [cwd, agentDir, packageDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-	for (const file of ["package.json", "spotlight-train.ts"]) {
+	for (const file of ["package.json", "spotlight-train.ts", "spotlight-collector.ts", "README.md"]) {
 		copyFileSync(fileURLToPath(new URL(file, import.meta.url)), join(packageDir, file));
 	}
 	writeFileSync(join(cwd, inputFile), `${body}\n`);

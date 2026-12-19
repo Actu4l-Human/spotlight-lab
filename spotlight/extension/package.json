@@ -1,9 +1,9 @@
 {
   "name": "omp-spotlight-recorder",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Opt-in local observer for OMP Spotlight tool traces",
   "omp": { "extensions": ["./spotlight-train.ts"] },
-  "files": ["spotlight-train.ts", "README.md"]
+  "files": ["spotlight-train.ts", "spotlight-collector.ts", "README.md"]
 }
