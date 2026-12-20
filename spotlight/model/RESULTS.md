@@ -2,6 +2,9 @@
 
 The locally generated `data.jsonl` contains 12,000 item rows in 1,500 complete, eight-item requests with scores labeled `whiskers-1.0.0`. The corrected evaluation shuffles sorted request IDs with seed 0 and holds out 15%: 1,275 training requests (10,200 rows), 225 held-out requests (1,800 rows). No request contributes rows to both partitions.
 
+## Prospective evaluation v2 (separate from the historical holdout)
+
+`prospective.py upgrade ROOT ASSETS` copies the v1 coefficients and population into a separately sealed v2 lock without refitting. Use `screen ROOT ASSETS --snapshot DIR` before `evaluate ROOT ASSETS --snapshot DIR`; evaluation is single-use. The 10 tasks, 3 repositories, 10–12 requests per task and 100 comparable cuts are provisional operational targets, not statistical power estimates. Request bootstrap intervals ignore clustering. Task resampling assumes genuinely independent work and cannot verify independence from labels alone.
 ## Offline ridge run
 
 Measured with Python 3.13.17 on `data.jsonl` using five epochs, learning rate `0.001`, and weight decay `0.001`:

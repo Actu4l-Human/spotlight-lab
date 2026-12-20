@@ -14,7 +14,7 @@ from offline_data import join_requests
 from objectives import aligned
 
 
-def cohort(root, model, limit=2048, per_task=12, excluded_tasks=()):
+def cohort(root, model, limit=2048, per_task=12, excluded_tasks=(), eligible_indices=None):
     scores = list(map(json.loads, (root/'scores').read_bytes().splitlines()))
     obs = []
     with (root/'events').open('rb') as stream:
@@ -30,6 +30,9 @@ def cohort(root, model, limit=2048, per_task=12, excluded_tasks=()):
                 obs.append((row['sessionId'], h, (e,original,z)))
     groups = defaultdict(list)
     excluded = Counter()
+    # Keep original indices; invalid score vectors must never reach heat reconstruction.
+    if eligible_indices is not None:
+        scores = [r if i in eligible_indices else {'sessionId':None,'reply':{'answers':{}}} for i,r in enumerate(scores)]
     for i,(e,o,z) in join_requests(scores,obs).items():
         row = scores[i]
         req = row['request']

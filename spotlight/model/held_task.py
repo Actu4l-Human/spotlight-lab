@@ -8,7 +8,7 @@ from contrast import extract
 from head_eval import Attention, cohort, head_fit, standardized, np, torch, metrics, budget_for, features, predict, fit
 
 
-def measure(cases, predictions):
+def measure(cases, predictions, *, individual=False):
     batch = []
     scores = []
     for (_, (_, req, truth, tool, (lines, ids, _), _)), pred in zip(cases, predictions, strict=True):
@@ -22,11 +22,15 @@ def measure(cases, predictions):
     result = subprocess.run(['bun',str(Path(__file__).with_name('replay.ts'))],check=True,text=True,capture_output=True,
                             input=''.join(json.dumps(b)+'\n' for b in batch))
     cuts=[]
-    for b,line in zip(batch,result.stdout.splitlines(),strict=True):
+    pairs=[]
+    for score,b,line in zip(scores,batch,result.stdout.splitlines(),strict=True):
         kept=json.loads(line)
         if kept.keys()==b['orders'].keys():
             top=set(b['orders']['teacher'][:10])
             cuts.append({m:len(top.intersection(ids))/len(top) for m,ids in kept.items()})
+        pairs.append({'ndcg':score,'retention':cuts[-1] if kept.keys()==b['orders'].keys() else None})
+    if individual:
+        return pairs
     return dict(requests=len(scores),cuts=len(cuts),models={m:[round(mean(r[m] for r in scores),4),
                 round(mean(r[m] for r in cuts),4) if cuts else None] for m in scores[0]})
 
