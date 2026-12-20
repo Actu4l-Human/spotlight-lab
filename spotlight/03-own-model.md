@@ -1,8 +1,8 @@
 # Making our own Spotlight model
 
-Spotlight's model is a black box behind one route, so "our own" means matching the **contract**, not the
-architecture. Everything below is what the live endpoint and the client source tell us; nothing about how
-Whiskers is built is observable, and we should not pretend otherwise.
+[Stencil's Spotlight article](https://stencil.so/blog/spotlight) describes reading relevance from transformer attention without generating tokens or post-training; higher thinking levels run more layers. The exact backbone, prompt, heads, aggregation and exit layers are not disclosed. Matching the API does not require reproducing those internals. The API measurements below are separate from the vendor's architecture description.
+
+`model/attention.py` tests an independent hypothesis: use a frozen [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) causal model, place intent and probe after ordered items, and pool query-to-item attention at several depths. The experimental depths do not correspond to known Whiskers settings. Teacher agreement and artifact rereads are not judged needed-line retention or task success. Run offline only on approved captures; no automatic integration.
 
 ## 1. The contract we have to satisfy
 
