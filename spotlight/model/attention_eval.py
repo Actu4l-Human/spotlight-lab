@@ -14,7 +14,7 @@ from offline_data import join_requests
 from objectives import aligned
 
 
-def cohort(root, model):
+def cohort(root, model, limit=2048, per_task=12, excluded_tasks=()):
     scores = list(map(json.loads, (root/'scores').read_bytes().splitlines()))
     obs = []
     with (root/'events').open('rb') as stream:
@@ -34,7 +34,7 @@ def cohort(root, model):
         row = scores[i]
         req = row['request']
         task = e.get('capture',{}).get('taskId')
-        if not task or z.get('holdout') or 'line' not in row['reply']['answers']:
+        if not task or task in excluded_tasks or z.get('holdout') or 'line' not in row['reply']['answers']:
             excluded['control_or_label'] += 1
             continue
         y = row['reply']['answers']['line']['scores']
@@ -49,14 +49,14 @@ def cohort(root, model):
             excluded['unverified'] += 1
             continue
         encoded = model.encode(req)
-        if len(encoded[0]) > 2048:
-            excluded['over_2048'] += 1
+        if len(encoded[0]) > limit:
+            excluded[f'over_{limit}'] += 1
             continue
         groups[task].append((i,req,y,tool,mapping,encoded))
     print('groups',list(map(len,groups.values())), 'excluded',excluded,flush=True)
     rng = random.Random(42)
     for group, entries in enumerate(groups.values()):
-        for case in rng.sample(entries,min(len(entries),12)):
+        for case in rng.sample(entries,min(len(entries),per_task)):
             yield group,case
 
 

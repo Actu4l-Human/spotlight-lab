@@ -4,6 +4,12 @@
 
 `model/attention.py` tests an independent hypothesis: use a frozen [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) causal model, place intent and probe after ordered items, and pool query-to-item attention at several depths. The experimental depths do not correspond to known Whiskers settings. Teacher agreement and artifact rereads are not judged needed-line retention or task success. Run offline only on approved captures; no automatic integration.
 
+### Attention pilot: one untuned configuration, no conclusion on mechanism
+
+The first comparison contained 24 requests across two task labels and 21 comparable reconstructed cuts, with no exact original renders. The 2,048-token ceiling excluded 85 requests. Query-last placement and uniform averaging over nine heads were choices, not known Whiskers internals. The ridge and hybrid scorers benefited from teacher supervision; the base MiniLM encoder and SmolLM2 did not receive Whiskers training. Neither a mechanism ranking nor an optimal exit depth follows from these measurements. The observed layer-18 advantage is exploratory. Keep the research directions open and production defaults unchanged.
+
+`head_eval.py` uses those same already-inspected requests for two-way task-held-out diagnostics. It fits linear weights on frozen head masses, compares against a shared-head control and refits contextual ridge on the same teacher labels. Neither task is an untouched test set. No original Pilot 04 training data is required.
+
 ## 1. The contract we have to satisfy
 
 `POST /v1/spotlight`, Bearer credential, body:
